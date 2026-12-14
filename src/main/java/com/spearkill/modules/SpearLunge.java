@@ -3,17 +3,23 @@
 //etianl: https://github.com/etianl
 package com.spearkill.modules;
 
+import com.spearkill.physics.FlightPathfinder;
+import com.spearkill.physics.TargetMotionTracker;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
+import meteordevelopment.meteorclient.renderer.ShapeMode;
 import meteordevelopment.meteorclient.settings.*;
 import meteordevelopment.meteorclient.systems.friends.Friends;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.Utils;
+import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
+import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
@@ -183,6 +189,36 @@ public class SpearLunge extends Module {
             .visible(() -> mode.get() == Mode.Lunge)
             .build()
     );
+    private final Setting<Boolean> pathfinding = sgLunge.add(new BoolSetting.Builder()
+            .name("Pathfinding")
+            .description("If the straight flight to the target or to the above point is blocked, path around obstacles instead of flying into them. FromAbove also falls back to this when the above approach is blocked.")
+            .defaultValue(true)
+            .visible(() -> mode.get() == Mode.Lunge)
+            .build()
+    );
+    private final Setting<Integer> pathfindingMaxNodes = sgLunge.add(new IntSetting.Builder()
+            .name("Pathfinding Max Nodes")
+            .description("Search budget per path. Higher finds longer detours but costs more per search.")
+            .defaultValue(4000)
+            .min(200)
+            .sliderRange(500, 20000)
+            .visible(() -> mode.get() == Mode.Lunge && pathfinding.get())
+            .build()
+    );
+    private final Setting<Boolean> renderFlightPath = sgLunge.add(new BoolSetting.Builder()
+            .name("Render Flight Path")
+            .description("Draw the path the lunge is following around obstacles.")
+            .defaultValue(false)
+            .visible(() -> mode.get() == Mode.Lunge && pathfinding.get())
+            .build()
+    );
+    private final Setting<SettingColor> flightPathColor = sgLunge.add(new ColorSetting.Builder()
+            .name("Flight Path Color")
+            .description("Color of the rendered flight path.")
+            .defaultValue(new SettingColor(80, 200, 255, 220))
+            .visible(() -> mode.get() == Mode.Lunge && pathfinding.get() && renderFlightPath.get())
+            .build()
+    );
     private final Setting<Boolean> stop = sgLunge.add(new BoolSetting.Builder()
             .name("Stop on target")
             .description("Stops the lunge when you reach the target.")
@@ -242,9 +278,70 @@ public class SpearLunge extends Module {
             .visible(() -> mode.get() == Mode.Lunge)
             .build()
     );
+    public enum PredictionEngine {
+        Linear,
+        Physics
+    }
+    private final Setting<Double> leadFalloff = sgLunge.add(new DoubleSetting.Builder()
+            .name("Lead Falloff")
+            .description("Within this distance of the target the lead fades linearly to zero, so the final approach is a direct chase. 0 = always full lead.")
+            .defaultValue(4.0)
+            .min(0.0)
+            .sliderRange(0.0, 16.0)
+            .visible(() -> mode.get() == Mode.Lunge && targetPrediction.get() > 0.0)
+            .build()
+    );
+    private final Setting<Double> hitboxAimRange = sgLunge.add(new DoubleSetting.Builder()
+            .name("Hitbox Aim Range")
+            .description("Within this distance, look at the target's actual hitbox instead of the lead point, so the stab lands. You still fly toward the lead point. 0 = always look at the lead point.")
+            .defaultValue(4.0)
+            .min(0.0)
+            .sliderRange(0.0, 16.0)
+            .visible(() -> mode.get() == Mode.Lunge)
+            .build()
+    );
+    private final Setting<PredictionEngine> predictionEngine = sgLunge.add(new EnumSetting.Builder<PredictionEngine>()
+            .name("Prediction Engine")
+            .description("Linear = extrapolate observed velocity. Physics = simulate the target tick by tick with the vanilla 26.3 movement engine (friction, gravity, jumps, elytra, fireworks, fluids, collisions).")
+            .defaultValue(PredictionEngine.Physics)
+            .visible(() -> mode.get() == Mode.Lunge && targetPrediction.get() > 0.0)
+            .build()
+    );
+    private final Setting<Integer> predictionTicks = sgLunge.add(new IntSetting.Builder()
+            .name("Prediction Ticks")
+            .description("How many ticks ahead the physics engine simulates when searching for an intercept.")
+            .defaultValue(30)
+            .min(1)
+            .sliderRange(5, 60)
+            .visible(() -> mode.get() == Mode.Lunge && targetPrediction.get() > 0.0 && predictionEngine.get() == PredictionEngine.Physics)
+            .build()
+    );
+    private final Setting<Integer> pingCompensation = sgLunge.add(new IntSetting.Builder()
+            .name("Ping Compensation")
+            .description("Simulate the target further ahead by this % of your ping. What you see is half a ping old and your lunge lands half a ping later, so 100% covers the full round trip.")
+            .defaultValue(100)
+            .min(0)
+            .sliderRange(0, 200)
+            .visible(() -> mode.get() == Mode.Lunge && targetPrediction.get() > 0.0 && predictionEngine.get() == PredictionEngine.Physics)
+            .build()
+    );
+    private final Setting<Boolean> renderPrediction = sgLunge.add(new BoolSetting.Builder()
+            .name("Render Prediction")
+            .description("Draw the simulated target path and the chosen intercept point.")
+            .defaultValue(false)
+            .visible(() -> mode.get() == Mode.Lunge && targetPrediction.get() > 0.0 && predictionEngine.get() == PredictionEngine.Physics)
+            .build()
+    );
+    private final Setting<SettingColor> predictionColor = sgLunge.add(new ColorSetting.Builder()
+            .name("Prediction Color")
+            .description("Color of the rendered prediction path.")
+            .defaultValue(new SettingColor(255, 80, 80, 200))
+            .visible(() -> mode.get() == Mode.Lunge && renderPrediction.get() && predictionEngine.get() == PredictionEngine.Physics)
+            .build()
+    );
     private final Setting<Boolean> elytraHandling = sgLunge.add(new BoolSetting.Builder()
             .name("Elytra Handling")
-            .description("Chase fall-flying players directly and cap the lateral prediction lead. Other targets keep your configured Lunge Direction.")
+            .description("Chase fall-flying players directly. With the Linear engine the lateral lead is also capped at 1 block. Other targets keep your configured Lunge Direction.")
             .defaultValue(true)
             .visible(() -> mode.get() == Mode.Lunge)
             .build()
@@ -285,6 +382,15 @@ public class SpearLunge extends Module {
     private boolean retreating = false;
     private int retreatTicks = 0;
     private boolean fromAboveFallGuard = false;
+    private final TargetMotionTracker motionTracker = new TargetMotionTracker();
+    private List<Vec3> renderPath = null;
+    private Vec3 renderIntercept = null;
+    private List<Vec3> flightPath = null;
+    private int flightPathIndex = 0;
+    private int flightPathTick = -1000;
+    private Vec3 flightPathGoal = null;
+    private int steerTick = -1;
+    private Vec3 steerVelocity = null;
     private static final double FROM_ABOVE_MAX_FALL_STEP = 2.5;
 
     public SpearLunge() {
@@ -324,6 +430,19 @@ public class SpearLunge extends Module {
         retreating = false;
         retreatTicks = 0;
         fromAboveFallGuard = false;
+        motionTracker.reset();
+        renderPath = null;
+        renderIntercept = null;
+        clearFlightPath();
+    }
+
+    private void clearFlightPath() {
+        flightPath = null;
+        flightPathIndex = 0;
+        flightPathTick = -1000;
+        flightPathGoal = null;
+        steerTick = -1;
+        steerVelocity = null;
     }
 
     private boolean isUsingSpear() {
@@ -340,6 +459,9 @@ public class SpearLunge extends Module {
         currentlyCharging = isUsingSpear();
 
         if (mode.get() == Mode.Lunge) {
+            if (killtarget instanceof LivingEntity living && living.isAlive()) {
+                motionTracker.observe(living, mc.player.tickCount);
+            }
             handleFromAboveFall();
             if (currentlyCharging && retreating) {
                 handleReengage();
@@ -495,6 +617,8 @@ public class SpearLunge extends Module {
         if (mc.player == null || mc.level == null) return;
 
         if (mode.get() == Mode.Lunge) {
+            drawPrediction(event);
+            drawFlightPath(event);
             if (retreating) return;
             if (currentlyCharging) {
                 if (killtarget == null) killtarget = target();
@@ -516,6 +640,7 @@ public class SpearLunge extends Module {
                 aboveTargetPos = null;
                 retreating = false;
                 retreatTicks = 0;
+                clearFlightPath();
             }
             return;
         }
@@ -542,8 +667,16 @@ public class SpearLunge extends Module {
                 : getReadyTicks(mc.player.getOffhandItem().getItem());
 
         updateTargetVelocity(killtarget);
+        if (killtarget instanceof LivingEntity living) motionTracker.observe(living, mc.player.tickCount);
         Vec3 predictedTarget = predictedTargetCenter(killtarget);
-        rotateToPoint(predictedTarget);
+        // Movement goes for the lead point; aim switches to the real hitbox up close,
+        // because the stab is along the look direction.
+        double hitboxDistance = mc.player.getEyePosition().distanceTo(killtarget.getBoundingBox().getCenter());
+        if (hitboxDistance <= hitboxAimRange.get()) {
+            rotateToTarget(killtarget);
+        } else {
+            rotateToPoint(predictedTarget);
+        }
 
         if (mc.player.getTicksUsingItem() > readyTicks) {
             AABB playerBox = mc.player.getBoundingBox().inflate(stopDistance.get());
@@ -565,7 +698,6 @@ public class SpearLunge extends Module {
             }
 
             double lungeSpeed = getLungeStrength.get();
-            Vec3 viewDir;
 
             if (killtarget == null) return;
 
@@ -582,67 +714,93 @@ public class SpearLunge extends Module {
                     && (directionMode == lungeMode.FromAbove || directionMode == lungeMode.Auto_FromAboveFirst)) {
                 fromAboveFallGuard = true;
             }
-            switch (directionMode) {
-                case DirectionBased -> {
-                    Vec3 targetDir = predictedTarget.subtract(mc.player.position()).normalize();
-                    viewDir = targetDir;
-
-                    mc.player.setSprinting(true);
-                    mc.player.setDeltaMovement(viewDir.scale(lungeSpeed));
+            Vec3 velocity;
+            if (directionMode == lungeMode.DirectionBased) {
+                velocity = flyTo(predictedTarget, lungeSpeed);
+            } else {
+                if (!firstPhase || aboveTargetPos == null) {
+                    aboveTargetPos = new Vec3(predictedTarget.x, predictedTarget.y + aboveHeight.get(), predictedTarget.z);
+                    firstPhase = true;
                 }
-                case FromAbove -> {
-                    if (!firstPhase || aboveTargetPos == null) {
-                        Vec3 targetCenter = predictedTarget;
-                        aboveTargetPos = new Vec3(targetCenter.x, targetCenter.y + aboveHeight.get(), targetCenter.z);
-                        firstPhase = true;
-                    }
 
-                    Vec3 playerPos = mc.player.position();
-                    double distToAbove = playerPos.distanceTo(aboveTargetPos);
+                double distToAbove = mc.player.position().distanceTo(aboveTargetPos);
+                boolean radiusCheck = directionMode == lungeMode.Auto_FromAboveFirst && checkdistanceinvalid.get();
+                boolean aboveValid = isFromAbovePathValid(aboveTargetPos, killtarget, radiusCheck);
 
-                    if (distToAbove < aboveHeightdistance.get()) {
-                        Vec3 targetDir = predictedTarget.subtract(playerPos).normalize();
-                        viewDir = targetDir;
-                        firstPhase = false;
-                    } else {
-                        Vec3 aboveDir = aboveTargetPos.subtract(playerPos).normalize();
-                        viewDir = aboveDir;
-                    }
-
-                    mc.player.setSprinting(true);
-                    mc.player.setDeltaMovement(viewDir.scale(lungeSpeed));
-                }
-                case Auto_FromAboveFirst -> {
-                    if (!firstPhase || aboveTargetPos == null) {
-                        Vec3 targetCenter = predictedTarget;
-                        aboveTargetPos = new Vec3(targetCenter.x, targetCenter.y + aboveHeight.get(), targetCenter.z);
-                        firstPhase = true;
-                    }
-
-                    Vec3 playerPos = mc.player.position();
-                    double distToAbove = playerPos.distanceTo(aboveTargetPos);
-
-                    boolean FromAbovePathValid = isFromAbovePathValid(aboveTargetPos, killtarget);
-
-                    if (!FromAbovePathValid) {
-                        Vec3 targetDir = predictedTarget.subtract(playerPos).normalize();
-                        viewDir = targetDir;
-                        firstPhase = false;
-                    } else if (distToAbove < aboveHeightdistance.get()) {
-                        Vec3 targetDir = predictedTarget.subtract(playerPos).normalize();
-                        viewDir = targetDir;
-                        firstPhase = false;
-                    } else {
-                        Vec3 aboveDir = aboveTargetPos.subtract(playerPos).normalize();
-                        viewDir = aboveDir;
-                    }
-
-                    mc.player.setSprinting(true);
-                    mc.player.setDeltaMovement(viewDir.scale(lungeSpeed));
+                if (!aboveValid || distToAbove < aboveHeightdistance.get()) {
+                    // Above approach is blocked, or we are there: go for the target,
+                    // pathing around anything in the way.
+                    firstPhase = false;
+                    velocity = flyTo(predictedTarget, lungeSpeed);
+                } else {
+                    velocity = flyTo(aboveTargetPos, lungeSpeed);
                 }
             }
+
+            mc.player.setSprinting(true);
+            mc.player.setDeltaMovement(velocity);
         }
     }
+
+    /**
+     * Velocity toward {@code point}. Flies straight when nothing is in the way
+     * (same as before); otherwise follows an A* flight path around obstacles.
+     * Steering is worked out once per tick and reused for every frame of it.
+     */
+    private Vec3 flyTo(Vec3 point, double speed) {
+        Vec3 direct = point.subtract(mc.player.position()).normalize().scale(speed);
+        if (!pathfinding.get()) {
+            clearFlightPath();
+            return direct;
+        }
+
+        int tick = mc.player.tickCount;
+        if (steerTick == tick && steerVelocity != null && flightPathGoal != null && flightPathGoal.distanceTo(point) < 0.5) {
+            return steerVelocity;
+        }
+
+        FlightPathfinder finder = new FlightPathfinder(mc.level, mc.player);
+        Vec3 here = mc.player.getBoundingBox().getCenter();
+        Vec3 result;
+
+        if (finder.clearFlight(here, point)) {
+            flightPath = null;
+            flightPathIndex = 0;
+            result = direct;
+        } else {
+            boolean stale = flightPath == null || flightPath.isEmpty()
+                    || flightPathIndex >= flightPath.size()
+                    || flightPathGoal == null || flightPathGoal.distanceTo(point) > 2.0
+                    || tick - flightPathTick >= 10
+                    || !finder.clearFlight(here, flightPath.get(flightPathIndex));
+            if (stale && tick != flightPathTick) {
+                flightPath = finder.find(here, point, pathfindingMaxNodes.get());
+                flightPathIndex = 0;
+                flightPathTick = tick;
+            }
+
+            if (flightPath == null || flightPath.isEmpty()) {
+                result = direct;
+            } else {
+                // Drop waypoints we've reached or can already see past.
+                while (flightPathIndex < flightPath.size() - 1
+                        && (here.distanceTo(flightPath.get(flightPathIndex)) < 0.75
+                        || finder.clearFlight(here, flightPath.get(flightPathIndex + 1)))) {
+                    flightPathIndex++;
+                }
+                Vec3 toWaypoint = flightPath.get(flightPathIndex).subtract(here);
+                double length = toWaypoint.length();
+                // Don't overshoot corners: never move further than the next waypoint in one tick.
+                result = length < 1.0E-4 ? direct : toWaypoint.scale(Math.min(speed, length) / length);
+            }
+        }
+
+        flightPathGoal = point;
+        steerTick = tick;
+        steerVelocity = result;
+        return result;
+    }
+
     private void updateTargetVelocity(Entity target) {
         if (mc.player == null || target == null) return;
         int tick = mc.player.tickCount;
@@ -672,13 +830,36 @@ public class SpearLunge extends Module {
         lastTargetTick = tick;
     }
 
+    /** Lead point, with the lead faded out inside Lead Falloff distance. */
     private Vec3 predictedTargetCenter(Entity target) {
         Vec3 center = target.getBoundingBox().getCenter();
+        Vec3 predicted = fullLeadTargetCenter(target);
+        double falloff = leadFalloff.get();
+        if (falloff <= 0.0) return predicted;
+        double distance = mc.player.getEyePosition().distanceTo(center);
+        double factor = Mth.clamp(distance / falloff, 0.0, 1.0);
+        return center.add(predicted.subtract(center).scale(factor));
+    }
+
+    private Vec3 fullLeadTargetCenter(Entity target) {
+        Vec3 center = target.getBoundingBox().getCenter();
         double prediction = targetPrediction.get();
-        if (prediction <= 0.0) return center;
+        if (prediction <= 0.0) {
+            renderPath = null;
+            renderIntercept = null;
+            return center;
+        }
 
         Vec3 eye = mc.player.getEyePosition();
         double lungeSpeed = Math.max(getLungeStrength.get(), 0.1);
+
+        if (predictionEngine.get() == PredictionEngine.Physics && target instanceof LivingEntity living) {
+            // The physics path already models elytra flight, so its lead is not capped.
+            return center.add(physicsLead(living, center, eye, lungeSpeed).scale(prediction));
+        }
+        renderPath = null;
+        renderIntercept = null;
+
         double distance = eye.distanceTo(center);
         double ticks = Math.min(distance / lungeSpeed, 20.0);
 
@@ -697,7 +878,56 @@ public class SpearLunge extends Module {
 
         Vec3 lead = targetVelocity.scale(ticks).scale(prediction);
         if (lead.lengthSqr() > 400.0) lead = lead.normalize().scale(20.0);
+        return capElytraLead(target, center, eye, lead);
+    }
 
+    /**
+     * Simulates the target forward with the vanilla movement engine and returns
+     * the offset from its current center to the first simulated point we can
+     * reach in time (or the last simulated point if none is reachable).
+     */
+    private Vec3 physicsLead(LivingEntity target, Vec3 center, Vec3 eye, double lungeSpeed) {
+        List<Vec3> path = motionTracker.predict(target, mc.player.tickCount, predictionTicks.get(), pingLeadTicks());
+        renderPath = path;
+        if (path.isEmpty()) {
+            renderIntercept = null;
+            return Vec3.ZERO;
+        }
+
+        Vec3 intercept = path.get(path.size() - 1);
+        Vec3 previous = TargetMotionTracker.serverPos(target).add(0.0, target.getBbHeight() / 2.0, 0.0);
+        double previousSlack = eye.distanceTo(previous) / lungeSpeed;
+        if (previousSlack <= 0.0) {
+            intercept = previous;
+        } else {
+            for (int i = 0; i < path.size(); i++) {
+                Vec3 point = path.get(i);
+                double slack = eye.distanceTo(point) / lungeSpeed - (i + 1);
+                if (slack <= 0.0) {
+                    // Interpolate between the last unreachable and first reachable tick.
+                    double t = previousSlack / (previousSlack - slack);
+                    intercept = previous.lerp(point, Mth.clamp(t, 0.0, 1.0));
+                    break;
+                }
+                previous = point;
+                previousSlack = slack;
+            }
+        }
+
+        renderIntercept = intercept;
+        return intercept.subtract(center);
+    }
+
+    /** Ticks to skip ahead for latency: round-trip ping scaled by Ping Compensation. */
+    private int pingLeadTicks() {
+        if (mc.getConnection() == null || mc.player == null) return 0;
+        PlayerInfo info = mc.getConnection().getPlayerInfo(mc.player.getUUID());
+        if (info == null) return 0;
+        double ticks = info.getLatency() / 50.0 * (pingCompensation.get() / 100.0);
+        return (int) Mth.clamp(Math.round(ticks), 0, 20);
+    }
+
+    private Vec3 capElytraLead(Entity target, Vec3 center, Vec3 eye, Vec3 lead) {
         if (isElytraTarget(target)) {
             // The spear stabs along a look ray. Only the part of the lead that
             // is perpendicular to the aim line moves that ray off the target,
@@ -734,7 +964,7 @@ public class SpearLunge extends Module {
         mc.player.setXRot(pitch);
     }
 
-    private boolean isFromAbovePathValid(Vec3 abovePos, Entity target) {
+    private boolean isFromAbovePathValid(Vec3 abovePos, Entity target, boolean radiusCheck) {
         if (mc.level == null || abovePos == null) return false;
 
         Vec3 targetCenter = target.getBoundingBox().getCenter();
@@ -743,7 +973,7 @@ public class SpearLunge extends Module {
             return false;
         }
 
-        if (checkdistanceinvalid.get()) {
+        if (radiusCheck) {
             double checkDistance = aboveHeightdistance.get();
             int radius = (int)checkDistance;
             for (int x = -radius; x <= radius; x++) {
@@ -857,6 +1087,39 @@ public class SpearLunge extends Module {
         mc.player.setXRot(pitch);
     }
 
+    private void drawFlightPath(Render3DEvent event) {
+        if (!renderFlightPath.get() || !pathfinding.get() || !currentlyCharging || mc.player == null) return;
+        List<Vec3> path = flightPath;
+        if (path == null || path.isEmpty()) return;
+        Vec3 previous = mc.player.getBoundingBox().getCenter();
+        for (int i = Math.min(flightPathIndex, path.size() - 1); i < path.size(); i++) {
+            Vec3 point = path.get(i);
+            event.renderer.line(previous.x, previous.y, previous.z, point.x, point.y, point.z, flightPathColor.get());
+            previous = point;
+        }
+    }
+
+    private void drawPrediction(Render3DEvent event) {
+        if (!renderPrediction.get() || predictionEngine.get() != PredictionEngine.Physics || !currentlyCharging) return;
+        List<Vec3> path = renderPath;
+        if (path == null || path.isEmpty() || killtarget == null) return;
+
+        Vec3 previous = killtarget.getBoundingBox().getCenter();
+        for (Vec3 point : path) {
+            event.renderer.line(previous.x, previous.y, previous.z, point.x, point.y, point.z, predictionColor.get());
+            previous = point;
+        }
+
+        Vec3 intercept = renderIntercept;
+        if (intercept != null) {
+            double hw = killtarget.getBbWidth() / 2.0;
+            double hh = killtarget.getBbHeight() / 2.0;
+            event.renderer.box(new AABB(intercept.x - hw, intercept.y - hh, intercept.z - hw,
+                    intercept.x + hw, intercept.y + hh, intercept.z + hw),
+                    predictionColor.get(), predictionColor.get(), ShapeMode.Lines, 0);
+        }
+    }
+
     @EventHandler
     private void onSendPacket(PacketEvent.Send event) {
         if (!Utils.canUpdate()) return;
@@ -876,6 +1139,14 @@ public class SpearLunge extends Module {
     @EventHandler
     private void onReceivePacket(PacketEvent.Receive event) {
         if (mc.level == null) return;
+        if (event.packet instanceof ClientboundSetEntityMotionPacket motion) {
+            // Raw server velocity; RemotePlayer smooths it before it reaches getDeltaMovement().
+            Entity target = killtarget;
+            if (target != null && motion.id() == target.getId()) {
+                motionTracker.onServerVelocity(motion.id(), motion.movement());
+            }
+            return;
+        }
         if (!(event.packet instanceof ClientboundPlayerPositionPacket)) return;
         if (mode.get() == Mode.Blink && isBlinking) {
             synchronized (packets) {

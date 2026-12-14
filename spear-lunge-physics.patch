@@ -1,0 +1,1672 @@
+diff --git a/README.md b/README.md
+index 68cf85a..250125e 100644
+--- a/README.md
++++ b/README.md
+@@ -5,7 +5,9 @@ A Meteor Client addon for Minecraft **26.3**, based on Trouser-Streak's `SpearKi
+ The base Lunge/Blink module plus:
+ 
+ - **Optional target prediction.** `Target Prediction` controls how far ahead to aim; set it to `0` to aim directly at the target. It uses an intercept-time lead based on the target's observed velocity and closing speed.
+-- **Automatic elytra handling.** Fall-flying players are chased directly (`DirectionBased`) and the lateral prediction lead is capped at 1 block, so a juke cannot pull the stab ray off them. Other targets keep your configured `Lunge Direction` and normal prediction. Turn off `Elytra Handling` to use the old behavior for every target.
++- **Physics prediction engine.** With `Prediction Engine` set to `Physics` (the default), the target is simulated tick by tick using a port of the vanilla 26.3 player movement code: ground and air friction (block slipperiness and friction/air-drag attributes), sprint speed and sprint-jump boost, jump delay and bunny-hops, gravity (including slow falling and levitation), soul sand/honey speed factors, elytra flight with firework boosts and turn rate, water and lava movement, cobweb/berry bush/powder snow slowdowns, slime and bed bounces, step-up, sneak edge back-off, and full block collisions. The target's movement input is worked out by inverting the vanilla movement step from its observed motion. The aim point is the first simulated position you can reach in time. The simulation is pushed ahead by your ping (`Ping Compensation`), because what you see is half a ping old and your lunge lands half a ping later. For elytra targets it starts from the exact velocity the server sends, keeps their measured turn and pitch rates going, and counts each firework attached to them, using the rocket's flight duration to work out how long the boost lasts. `Linear` keeps the old velocity extrapolation.
++- **Pathfinding.** If the straight flight to the target (or to the FromAbove point) is blocked, the lunge plans a 3D A* flight path through open air around the obstacles, avoiding lava, fire, magma, cobwebs, cactus and similar blocks, and follows it. It flies straight again as soon as the target is in clear line. `FromAbove` no longer insists on the dive: if the point above the target or the drop from it is blocked, it goes for the target directly and paths around obstacles. `Auto_FromAboveFirst` behaves the same, plus the optional radius check from `Trigger Distance Validition`.
++- **Automatic elytra handling.** Fall-flying players are chased directly (`DirectionBased`). With the `Linear` engine the lateral lead is also capped at 1 block; the `Physics` engine models elytra flight, so its lead is not capped. Other targets keep your configured `Lunge Direction` and normal prediction. Turn off `Elytra Handling` to use the old behavior for every target.
+ - **FromAbove fall protection.** While using `FromAbove`, the module caps the descent and resets fall distance on the way down, so the dive itself cannot deal fall damage. It does not import, toggle, or modify Meteor NoFall. Turn off `FromAbove Fall Protection` for full-speed dives with normal fall damage.
+ - **Re-engage.** If a pass reaches the target and it is still alive, or if you start too close to the target, the module backs off to `Retreat Distance`, waits `Re-engage Delay`, and lunges again. It stops retreating after 40 ticks if something blocks it.
+ - **NoFall is never touched.** There is no NoFall setting, import, or toggle. Use Meteor NoFall normally.
+@@ -32,6 +34,9 @@ The base Lunge/Blink module plus:
+ | `Above Height Trigger Distance` | 3.0 | Distance to the above point before diving at the target. |
+ | `FromAbove Fall Protection` | on | Caps the FromAbove descent and resets fall distance. Off = full-speed dives with normal fall damage. |
+ | `SpearVelocity` | 5.0 | Velocity applied toward the target. |
++| `Pathfinding` | on | Path around obstacles instead of flying into them; FromAbove falls back to it when the above approach is blocked. |
++| `Pathfinding Max Nodes` | 4000 | Search budget per path. |
++| `Render Flight Path` | off | Draw the path being followed. |
+ | `Stop on target` | on | Original SpearKill stop-at-target behavior (when Re-engage is off). |
+ | `Stop Distance` | 2.0 | Hitbox distance used by the original stop and by the close-range re-engage trigger. |
+ | `Re-engage` | on | Back off and lunge again if the target survives a pass or you start too close. |
+@@ -39,7 +44,13 @@ The base Lunge/Blink module plus:
+ | `Retreat Speed` | 10.0 | Speed used while backing away. |
+ | `Re-engage Delay` | 0 | Ticks to wait after backing off before lunging again. |
+ | `Target Prediction` | 1.0 | Intercept lead: 0 = no lead, 1 = estimated intercept, 2 = double. |
+-| `Elytra Handling` | on | Fall-flying players use `DirectionBased` and a 1-block lateral lead; other targets keep `Lunge Direction` and normal prediction. |
++| `Lead Falloff` | 4.0 | Lead fades to zero within this distance, so the last stretch is a direct chase. |
++| `Hitbox Aim Range` | 4.0 | Within this distance, look at the real hitbox (for the stab) while still flying to the lead point. |
++| `Prediction Engine` | Physics | Physics = vanilla movement simulation; Linear = velocity extrapolation. |
++| `Prediction Ticks` | 30 | How far ahead the physics engine simulates. |
++| `Ping Compensation` | 100% | Extra look-ahead as a % of your round-trip ping. |
++| `Render Prediction` | off | Draw the simulated path and intercept box. |
++| `Elytra Handling` | on | Fall-flying players use `DirectionBased` (plus a 1-block lateral lead cap with `Linear`); other targets keep `Lunge Direction` and normal prediction. |
+ | `Lunge Delay Modifier` | 100% | How long to wait for the spear charge. |
+ 
+ When `Elytra Handling` is on, a fall-flying player is always chased with `DirectionBased`; your `Lunge Direction` and `Target Prediction` still apply normally to every other target.
+diff --git a/src/main/java/com/spearkill/modules/SpearLunge.java b/src/main/java/com/spearkill/modules/SpearLunge.java
+index 35fd4d6..7a2181c 100644
+--- a/src/main/java/com/spearkill/modules/SpearLunge.java
++++ b/src/main/java/com/spearkill/modules/SpearLunge.java
+@@ -3,17 +3,23 @@
+ //etianl: https://github.com/etianl
+ package com.spearkill.modules;
+ 
++import com.spearkill.physics.FlightPathfinder;
++import com.spearkill.physics.TargetMotionTracker;
+ import meteordevelopment.meteorclient.events.packets.PacketEvent;
+ import meteordevelopment.meteorclient.events.render.Render3DEvent;
+ import meteordevelopment.meteorclient.events.world.TickEvent;
++import meteordevelopment.meteorclient.renderer.ShapeMode;
+ import meteordevelopment.meteorclient.settings.*;
+ import meteordevelopment.meteorclient.systems.friends.Friends;
+ import meteordevelopment.meteorclient.systems.modules.Categories;
+ import meteordevelopment.meteorclient.systems.modules.Module;
+ import meteordevelopment.meteorclient.utils.Utils;
++import meteordevelopment.meteorclient.utils.render.color.SettingColor;
+ import meteordevelopment.orbit.EventHandler;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
++import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
++import net.minecraft.client.multiplayer.PlayerInfo;
+ import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+ import net.minecraft.util.Mth;
+ import net.minecraft.world.InteractionHand;
+@@ -183,6 +189,36 @@ public class SpearLunge extends Module {
+             .visible(() -> mode.get() == Mode.Lunge)
+             .build()
+     );
++    private final Setting<Boolean> pathfinding = sgLunge.add(new BoolSetting.Builder()
++            .name("Pathfinding")
++            .description("If the straight flight to the target or to the above point is blocked, path around obstacles instead of flying into them. FromAbove also falls back to this when the above approach is blocked.")
++            .defaultValue(true)
++            .visible(() -> mode.get() == Mode.Lunge)
++            .build()
++    );
++    private final Setting<Integer> pathfindingMaxNodes = sgLunge.add(new IntSetting.Builder()
++            .name("Pathfinding Max Nodes")
++            .description("Search budget per path. Higher finds longer detours but costs more per search.")
++            .defaultValue(4000)
++            .min(200)
++            .sliderRange(500, 20000)
++            .visible(() -> mode.get() == Mode.Lunge && pathfinding.get())
++            .build()
++    );
++    private final Setting<Boolean> renderFlightPath = sgLunge.add(new BoolSetting.Builder()
++            .name("Render Flight Path")
++            .description("Draw the path the lunge is following around obstacles.")
++            .defaultValue(false)
++            .visible(() -> mode.get() == Mode.Lunge && pathfinding.get())
++            .build()
++    );
++    private final Setting<SettingColor> flightPathColor = sgLunge.add(new ColorSetting.Builder()
++            .name("Flight Path Color")
++            .description("Color of the rendered flight path.")
++            .defaultValue(new SettingColor(80, 200, 255, 220))
++            .visible(() -> mode.get() == Mode.Lunge && pathfinding.get() && renderFlightPath.get())
++            .build()
++    );
+     private final Setting<Boolean> stop = sgLunge.add(new BoolSetting.Builder()
+             .name("Stop on target")
+             .description("Stops the lunge when you reach the target.")
+@@ -242,9 +278,70 @@ public class SpearLunge extends Module {
+             .visible(() -> mode.get() == Mode.Lunge)
+             .build()
+     );
++    public enum PredictionEngine {
++        Linear,
++        Physics
++    }
++    private final Setting<Double> leadFalloff = sgLunge.add(new DoubleSetting.Builder()
++            .name("Lead Falloff")
++            .description("Within this distance of the target the lead fades linearly to zero, so the final approach is a direct chase. 0 = always full lead.")
++            .defaultValue(4.0)
++            .min(0.0)
++            .sliderRange(0.0, 16.0)
++            .visible(() -> mode.get() == Mode.Lunge && targetPrediction.get() > 0.0)
++            .build()
++    );
++    private final Setting<Double> hitboxAimRange = sgLunge.add(new DoubleSetting.Builder()
++            .name("Hitbox Aim Range")
++            .description("Within this distance, look at the target's actual hitbox instead of the lead point, so the stab lands. You still fly toward the lead point. 0 = always look at the lead point.")
++            .defaultValue(4.0)
++            .min(0.0)
++            .sliderRange(0.0, 16.0)
++            .visible(() -> mode.get() == Mode.Lunge)
++            .build()
++    );
++    private final Setting<PredictionEngine> predictionEngine = sgLunge.add(new EnumSetting.Builder<PredictionEngine>()
++            .name("Prediction Engine")
++            .description("Linear = extrapolate observed velocity. Physics = simulate the target tick by tick with the vanilla 26.3 movement engine (friction, gravity, jumps, elytra, fireworks, fluids, collisions).")
++            .defaultValue(PredictionEngine.Physics)
++            .visible(() -> mode.get() == Mode.Lunge && targetPrediction.get() > 0.0)
++            .build()
++    );
++    private final Setting<Integer> predictionTicks = sgLunge.add(new IntSetting.Builder()
++            .name("Prediction Ticks")
++            .description("How many ticks ahead the physics engine simulates when searching for an intercept.")
++            .defaultValue(30)
++            .min(1)
++            .sliderRange(5, 60)
++            .visible(() -> mode.get() == Mode.Lunge && targetPrediction.get() > 0.0 && predictionEngine.get() == PredictionEngine.Physics)
++            .build()
++    );
++    private final Setting<Integer> pingCompensation = sgLunge.add(new IntSetting.Builder()
++            .name("Ping Compensation")
++            .description("Simulate the target further ahead by this % of your ping. What you see is half a ping old and your lunge lands half a ping later, so 100% covers the full round trip.")
++            .defaultValue(100)
++            .min(0)
++            .sliderRange(0, 200)
++            .visible(() -> mode.get() == Mode.Lunge && targetPrediction.get() > 0.0 && predictionEngine.get() == PredictionEngine.Physics)
++            .build()
++    );
++    private final Setting<Boolean> renderPrediction = sgLunge.add(new BoolSetting.Builder()
++            .name("Render Prediction")
++            .description("Draw the simulated target path and the chosen intercept point.")
++            .defaultValue(false)
++            .visible(() -> mode.get() == Mode.Lunge && targetPrediction.get() > 0.0 && predictionEngine.get() == PredictionEngine.Physics)
++            .build()
++    );
++    private final Setting<SettingColor> predictionColor = sgLunge.add(new ColorSetting.Builder()
++            .name("Prediction Color")
++            .description("Color of the rendered prediction path.")
++            .defaultValue(new SettingColor(255, 80, 80, 200))
++            .visible(() -> mode.get() == Mode.Lunge && renderPrediction.get() && predictionEngine.get() == PredictionEngine.Physics)
++            .build()
++    );
+     private final Setting<Boolean> elytraHandling = sgLunge.add(new BoolSetting.Builder()
+             .name("Elytra Handling")
+-            .description("Chase fall-flying players directly and cap the lateral prediction lead. Other targets keep your configured Lunge Direction.")
++            .description("Chase fall-flying players directly. With the Linear engine the lateral lead is also capped at 1 block. Other targets keep your configured Lunge Direction.")
+             .defaultValue(true)
+             .visible(() -> mode.get() == Mode.Lunge)
+             .build()
+@@ -285,6 +382,15 @@ public class SpearLunge extends Module {
+     private boolean retreating = false;
+     private int retreatTicks = 0;
+     private boolean fromAboveFallGuard = false;
++    private final TargetMotionTracker motionTracker = new TargetMotionTracker();
++    private List<Vec3> renderPath = null;
++    private Vec3 renderIntercept = null;
++    private List<Vec3> flightPath = null;
++    private int flightPathIndex = 0;
++    private int flightPathTick = -1000;
++    private Vec3 flightPathGoal = null;
++    private int steerTick = -1;
++    private Vec3 steerVelocity = null;
+     private static final double FROM_ABOVE_MAX_FALL_STEP = 2.5;
+ 
+     public SpearLunge() {
+@@ -324,6 +430,19 @@ public class SpearLunge extends Module {
+         retreating = false;
+         retreatTicks = 0;
+         fromAboveFallGuard = false;
++        motionTracker.reset();
++        renderPath = null;
++        renderIntercept = null;
++        clearFlightPath();
++    }
++
++    private void clearFlightPath() {
++        flightPath = null;
++        flightPathIndex = 0;
++        flightPathTick = -1000;
++        flightPathGoal = null;
++        steerTick = -1;
++        steerVelocity = null;
+     }
+ 
+     private boolean isUsingSpear() {
+@@ -340,6 +459,9 @@ public class SpearLunge extends Module {
+         currentlyCharging = isUsingSpear();
+ 
+         if (mode.get() == Mode.Lunge) {
++            if (killtarget instanceof LivingEntity living && living.isAlive()) {
++                motionTracker.observe(living, mc.player.tickCount);
++            }
+             handleFromAboveFall();
+             if (currentlyCharging && retreating) {
+                 handleReengage();
+@@ -495,6 +617,8 @@ public class SpearLunge extends Module {
+         if (mc.player == null || mc.level == null) return;
+ 
+         if (mode.get() == Mode.Lunge) {
++            drawPrediction(event);
++            drawFlightPath(event);
+             if (retreating) return;
+             if (currentlyCharging) {
+                 if (killtarget == null) killtarget = target();
+@@ -516,6 +640,7 @@ public class SpearLunge extends Module {
+                 aboveTargetPos = null;
+                 retreating = false;
+                 retreatTicks = 0;
++                clearFlightPath();
+             }
+             return;
+         }
+@@ -542,8 +667,16 @@ public class SpearLunge extends Module {
+                 : getReadyTicks(mc.player.getOffhandItem().getItem());
+ 
+         updateTargetVelocity(killtarget);
++        if (killtarget instanceof LivingEntity living) motionTracker.observe(living, mc.player.tickCount);
+         Vec3 predictedTarget = predictedTargetCenter(killtarget);
+-        rotateToPoint(predictedTarget);
++        // Movement goes for the lead point; aim switches to the real hitbox up close,
++        // because the stab is along the look direction.
++        double hitboxDistance = mc.player.getEyePosition().distanceTo(killtarget.getBoundingBox().getCenter());
++        if (hitboxDistance <= hitboxAimRange.get()) {
++            rotateToTarget(killtarget);
++        } else {
++            rotateToPoint(predictedTarget);
++        }
+ 
+         if (mc.player.getTicksUsingItem() > readyTicks) {
+             AABB playerBox = mc.player.getBoundingBox().inflate(stopDistance.get());
+@@ -565,7 +698,6 @@ public class SpearLunge extends Module {
+             }
+ 
+             double lungeSpeed = getLungeStrength.get();
+-            Vec3 viewDir;
+ 
+             if (killtarget == null) return;
+ 
+@@ -582,67 +714,93 @@ public class SpearLunge extends Module {
+                     && (directionMode == lungeMode.FromAbove || directionMode == lungeMode.Auto_FromAboveFirst)) {
+                 fromAboveFallGuard = true;
+             }
+-            switch (directionMode) {
+-                case DirectionBased -> {
+-                    Vec3 targetDir = predictedTarget.subtract(mc.player.position()).normalize();
+-                    viewDir = targetDir;
+-
+-                    mc.player.setSprinting(true);
+-                    mc.player.setDeltaMovement(viewDir.scale(lungeSpeed));
++            Vec3 velocity;
++            if (directionMode == lungeMode.DirectionBased) {
++                velocity = flyTo(predictedTarget, lungeSpeed);
++            } else {
++                if (!firstPhase || aboveTargetPos == null) {
++                    aboveTargetPos = new Vec3(predictedTarget.x, predictedTarget.y + aboveHeight.get(), predictedTarget.z);
++                    firstPhase = true;
+                 }
+-                case FromAbove -> {
+-                    if (!firstPhase || aboveTargetPos == null) {
+-                        Vec3 targetCenter = predictedTarget;
+-                        aboveTargetPos = new Vec3(targetCenter.x, targetCenter.y + aboveHeight.get(), targetCenter.z);
+-                        firstPhase = true;
+-                    }
+ 
+-                    Vec3 playerPos = mc.player.position();
+-                    double distToAbove = playerPos.distanceTo(aboveTargetPos);
++                double distToAbove = mc.player.position().distanceTo(aboveTargetPos);
++                boolean radiusCheck = directionMode == lungeMode.Auto_FromAboveFirst && checkdistanceinvalid.get();
++                boolean aboveValid = isFromAbovePathValid(aboveTargetPos, killtarget, radiusCheck);
+ 
+-                    if (distToAbove < aboveHeightdistance.get()) {
+-                        Vec3 targetDir = predictedTarget.subtract(playerPos).normalize();
+-                        viewDir = targetDir;
+-                        firstPhase = false;
+-                    } else {
+-                        Vec3 aboveDir = aboveTargetPos.subtract(playerPos).normalize();
+-                        viewDir = aboveDir;
+-                    }
+-
+-                    mc.player.setSprinting(true);
+-                    mc.player.setDeltaMovement(viewDir.scale(lungeSpeed));
++                if (!aboveValid || distToAbove < aboveHeightdistance.get()) {
++                    // Above approach is blocked, or we are there: go for the target,
++                    // pathing around anything in the way.
++                    firstPhase = false;
++                    velocity = flyTo(predictedTarget, lungeSpeed);
++                } else {
++                    velocity = flyTo(aboveTargetPos, lungeSpeed);
+                 }
+-                case Auto_FromAboveFirst -> {
+-                    if (!firstPhase || aboveTargetPos == null) {
+-                        Vec3 targetCenter = predictedTarget;
+-                        aboveTargetPos = new Vec3(targetCenter.x, targetCenter.y + aboveHeight.get(), targetCenter.z);
+-                        firstPhase = true;
+-                    }
++            }
+ 
+-                    Vec3 playerPos = mc.player.position();
+-                    double distToAbove = playerPos.distanceTo(aboveTargetPos);
++            mc.player.setSprinting(true);
++            mc.player.setDeltaMovement(velocity);
++        }
++    }
+ 
+-                    boolean FromAbovePathValid = isFromAbovePathValid(aboveTargetPos, killtarget);
++    /**
++     * Velocity toward {@code point}. Flies straight when nothing is in the way
++     * (same as before); otherwise follows an A* flight path around obstacles.
++     * Steering is worked out once per tick and reused for every frame of it.
++     */
++    private Vec3 flyTo(Vec3 point, double speed) {
++        Vec3 direct = point.subtract(mc.player.position()).normalize().scale(speed);
++        if (!pathfinding.get()) {
++            clearFlightPath();
++            return direct;
++        }
+ 
+-                    if (!FromAbovePathValid) {
+-                        Vec3 targetDir = predictedTarget.subtract(playerPos).normalize();
+-                        viewDir = targetDir;
+-                        firstPhase = false;
+-                    } else if (distToAbove < aboveHeightdistance.get()) {
+-                        Vec3 targetDir = predictedTarget.subtract(playerPos).normalize();
+-                        viewDir = targetDir;
+-                        firstPhase = false;
+-                    } else {
+-                        Vec3 aboveDir = aboveTargetPos.subtract(playerPos).normalize();
+-                        viewDir = aboveDir;
+-                    }
++        int tick = mc.player.tickCount;
++        if (steerTick == tick && steerVelocity != null && flightPathGoal != null && flightPathGoal.distanceTo(point) < 0.5) {
++            return steerVelocity;
++        }
++
++        FlightPathfinder finder = new FlightPathfinder(mc.level, mc.player);
++        Vec3 here = mc.player.getBoundingBox().getCenter();
++        Vec3 result;
++
++        if (finder.clearFlight(here, point)) {
++            flightPath = null;
++            flightPathIndex = 0;
++            result = direct;
++        } else {
++            boolean stale = flightPath == null || flightPath.isEmpty()
++                    || flightPathIndex >= flightPath.size()
++                    || flightPathGoal == null || flightPathGoal.distanceTo(point) > 2.0
++                    || tick - flightPathTick >= 10
++                    || !finder.clearFlight(here, flightPath.get(flightPathIndex));
++            if (stale && tick != flightPathTick) {
++                flightPath = finder.find(here, point, pathfindingMaxNodes.get());
++                flightPathIndex = 0;
++                flightPathTick = tick;
++            }
+ 
+-                    mc.player.setSprinting(true);
+-                    mc.player.setDeltaMovement(viewDir.scale(lungeSpeed));
++            if (flightPath == null || flightPath.isEmpty()) {
++                result = direct;
++            } else {
++                // Drop waypoints we've reached or can already see past.
++                while (flightPathIndex < flightPath.size() - 1
++                        && (here.distanceTo(flightPath.get(flightPathIndex)) < 0.75
++                        || finder.clearFlight(here, flightPath.get(flightPathIndex + 1)))) {
++                    flightPathIndex++;
+                 }
++                Vec3 toWaypoint = flightPath.get(flightPathIndex).subtract(here);
++                double length = toWaypoint.length();
++                // Don't overshoot corners: never move further than the next waypoint in one tick.
++                result = length < 1.0E-4 ? direct : toWaypoint.scale(Math.min(speed, length) / length);
+             }
+         }
++
++        flightPathGoal = point;
++        steerTick = tick;
++        steerVelocity = result;
++        return result;
+     }
++
+     private void updateTargetVelocity(Entity target) {
+         if (mc.player == null || target == null) return;
+         int tick = mc.player.tickCount;
+@@ -672,13 +830,36 @@ public class SpearLunge extends Module {
+         lastTargetTick = tick;
+     }
+ 
++    /** Lead point, with the lead faded out inside Lead Falloff distance. */
+     private Vec3 predictedTargetCenter(Entity target) {
++        Vec3 center = target.getBoundingBox().getCenter();
++        Vec3 predicted = fullLeadTargetCenter(target);
++        double falloff = leadFalloff.get();
++        if (falloff <= 0.0) return predicted;
++        double distance = mc.player.getEyePosition().distanceTo(center);
++        double factor = Mth.clamp(distance / falloff, 0.0, 1.0);
++        return center.add(predicted.subtract(center).scale(factor));
++    }
++
++    private Vec3 fullLeadTargetCenter(Entity target) {
+         Vec3 center = target.getBoundingBox().getCenter();
+         double prediction = targetPrediction.get();
+-        if (prediction <= 0.0) return center;
++        if (prediction <= 0.0) {
++            renderPath = null;
++            renderIntercept = null;
++            return center;
++        }
+ 
+         Vec3 eye = mc.player.getEyePosition();
+         double lungeSpeed = Math.max(getLungeStrength.get(), 0.1);
++
++        if (predictionEngine.get() == PredictionEngine.Physics && target instanceof LivingEntity living) {
++            // The physics path already models elytra flight, so its lead is not capped.
++            return center.add(physicsLead(living, center, eye, lungeSpeed).scale(prediction));
++        }
++        renderPath = null;
++        renderIntercept = null;
++
+         double distance = eye.distanceTo(center);
+         double ticks = Math.min(distance / lungeSpeed, 20.0);
+ 
+@@ -697,7 +878,56 @@ public class SpearLunge extends Module {
+ 
+         Vec3 lead = targetVelocity.scale(ticks).scale(prediction);
+         if (lead.lengthSqr() > 400.0) lead = lead.normalize().scale(20.0);
++        return capElytraLead(target, center, eye, lead);
++    }
+ 
++    /**
++     * Simulates the target forward with the vanilla movement engine and returns
++     * the offset from its current center to the first simulated point we can
++     * reach in time (or the last simulated point if none is reachable).
++     */
++    private Vec3 physicsLead(LivingEntity target, Vec3 center, Vec3 eye, double lungeSpeed) {
++        List<Vec3> path = motionTracker.predict(target, mc.player.tickCount, predictionTicks.get(), pingLeadTicks());
++        renderPath = path;
++        if (path.isEmpty()) {
++            renderIntercept = null;
++            return Vec3.ZERO;
++        }
++
++        Vec3 intercept = path.get(path.size() - 1);
++        Vec3 previous = TargetMotionTracker.serverPos(target).add(0.0, target.getBbHeight() / 2.0, 0.0);
++        double previousSlack = eye.distanceTo(previous) / lungeSpeed;
++        if (previousSlack <= 0.0) {
++            intercept = previous;
++        } else {
++            for (int i = 0; i < path.size(); i++) {
++                Vec3 point = path.get(i);
++                double slack = eye.distanceTo(point) / lungeSpeed - (i + 1);
++                if (slack <= 0.0) {
++                    // Interpolate between the last unreachable and first reachable tick.
++                    double t = previousSlack / (previousSlack - slack);
++                    intercept = previous.lerp(point, Mth.clamp(t, 0.0, 1.0));
++                    break;
++                }
++                previous = point;
++                previousSlack = slack;
++            }
++        }
++
++        renderIntercept = intercept;
++        return intercept.subtract(center);
++    }
++
++    /** Ticks to skip ahead for latency: round-trip ping scaled by Ping Compensation. */
++    private int pingLeadTicks() {
++        if (mc.getConnection() == null || mc.player == null) return 0;
++        PlayerInfo info = mc.getConnection().getPlayerInfo(mc.player.getUUID());
++        if (info == null) return 0;
++        double ticks = info.getLatency() / 50.0 * (pingCompensation.get() / 100.0);
++        return (int) Mth.clamp(Math.round(ticks), 0, 20);
++    }
++
++    private Vec3 capElytraLead(Entity target, Vec3 center, Vec3 eye, Vec3 lead) {
+         if (isElytraTarget(target)) {
+             // The spear stabs along a look ray. Only the part of the lead that
+             // is perpendicular to the aim line moves that ray off the target,
+@@ -734,7 +964,7 @@ public class SpearLunge extends Module {
+         mc.player.setXRot(pitch);
+     }
+ 
+-    private boolean isFromAbovePathValid(Vec3 abovePos, Entity target) {
++    private boolean isFromAbovePathValid(Vec3 abovePos, Entity target, boolean radiusCheck) {
+         if (mc.level == null || abovePos == null) return false;
+ 
+         Vec3 targetCenter = target.getBoundingBox().getCenter();
+@@ -743,7 +973,7 @@ public class SpearLunge extends Module {
+             return false;
+         }
+ 
+-        if (checkdistanceinvalid.get()) {
++        if (radiusCheck) {
+             double checkDistance = aboveHeightdistance.get();
+             int radius = (int)checkDistance;
+             for (int x = -radius; x <= radius; x++) {
+@@ -857,6 +1087,39 @@ public class SpearLunge extends Module {
+         mc.player.setXRot(pitch);
+     }
+ 
++    private void drawFlightPath(Render3DEvent event) {
++        if (!renderFlightPath.get() || !pathfinding.get() || !currentlyCharging || mc.player == null) return;
++        List<Vec3> path = flightPath;
++        if (path == null || path.isEmpty()) return;
++        Vec3 previous = mc.player.getBoundingBox().getCenter();
++        for (int i = Math.min(flightPathIndex, path.size() - 1); i < path.size(); i++) {
++            Vec3 point = path.get(i);
++            event.renderer.line(previous.x, previous.y, previous.z, point.x, point.y, point.z, flightPathColor.get());
++            previous = point;
++        }
++    }
++
++    private void drawPrediction(Render3DEvent event) {
++        if (!renderPrediction.get() || predictionEngine.get() != PredictionEngine.Physics || !currentlyCharging) return;
++        List<Vec3> path = renderPath;
++        if (path == null || path.isEmpty() || killtarget == null) return;
++
++        Vec3 previous = killtarget.getBoundingBox().getCenter();
++        for (Vec3 point : path) {
++            event.renderer.line(previous.x, previous.y, previous.z, point.x, point.y, point.z, predictionColor.get());
++            previous = point;
++        }
++
++        Vec3 intercept = renderIntercept;
++        if (intercept != null) {
++            double hw = killtarget.getBbWidth() / 2.0;
++            double hh = killtarget.getBbHeight() / 2.0;
++            event.renderer.box(new AABB(intercept.x - hw, intercept.y - hh, intercept.z - hw,
++                    intercept.x + hw, intercept.y + hh, intercept.z + hw),
++                    predictionColor.get(), predictionColor.get(), ShapeMode.Lines, 0);
++        }
++    }
++
+     @EventHandler
+     private void onSendPacket(PacketEvent.Send event) {
+         if (!Utils.canUpdate()) return;
+@@ -876,6 +1139,14 @@ public class SpearLunge extends Module {
+     @EventHandler
+     private void onReceivePacket(PacketEvent.Receive event) {
+         if (mc.level == null) return;
++        if (event.packet instanceof ClientboundSetEntityMotionPacket motion) {
++            // Raw server velocity; RemotePlayer smooths it before it reaches getDeltaMovement().
++            Entity target = killtarget;
++            if (target != null && motion.id() == target.getId()) {
++                motionTracker.onServerVelocity(motion.id(), motion.movement());
++            }
++            return;
++        }
+         if (!(event.packet instanceof ClientboundPlayerPositionPacket)) return;
+         if (mode.get() == Mode.Blink && isBlinking) {
+             synchronized (packets) {
+diff --git a/src/main/java/com/spearkill/physics/FlightPathfinder.java b/src/main/java/com/spearkill/physics/FlightPathfinder.java
+new file mode 100644
+index 0000000..1c3a021
+--- /dev/null
++++ b/src/main/java/com/spearkill/physics/FlightPathfinder.java
+@@ -0,0 +1,228 @@
++package com.spearkill.physics;
++
++import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
++import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap;
++import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
++import net.minecraft.core.BlockPos;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.Vec3;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++import java.util.PriorityQueue;
++
++/**
++ * 3D A* through open air for a free-flying hitbox (the lunge ignores gravity
++ * while it is driving velocity). Nodes are block cells; a node is open when
++ * the entity's box, with its feet at the cell's bottom center, fits there and
++ * nothing dangerous is touching it. The search stops at the first node with an
++ * unobstructed straight flight to the goal, and the result is string-pulled so
++ * it only turns where it has to.
++ *
++ * All points here are box centers, not feet positions.
++ */
++public final class FlightPathfinder {
++    private static final double CLEAR_STEP = 0.4;
++    private static final double GOAL_CHECK_RANGE = 24.0;
++
++    private final Level level;
++    private final Entity entity;
++    private final double halfWidth;
++    private final double halfHeight;
++    private final Long2ByteOpenHashMap openCache = new Long2ByteOpenHashMap();
++
++    public FlightPathfinder(Level level, Entity entity) {
++        this.level = level;
++        this.entity = entity;
++        this.halfWidth = entity.getBbWidth() / 2.0;
++        this.halfHeight = entity.getBbHeight() / 2.0;
++    }
++
++    /** Box of the entity centered on {@code center}, shrunk a hair so resting on a surface is not a collision. */
++    public AABB boxAt(Vec3 center) {
++        return new AABB(center.x - halfWidth, center.y - halfHeight, center.z - halfWidth,
++                center.x + halfWidth, center.y + halfHeight, center.z + halfWidth).deflate(0.01);
++    }
++
++    /** True if the box can travel in a straight line from {@code from} to {@code to} without hitting anything. */
++    public boolean clearFlight(Vec3 from, Vec3 to) {
++        Vec3 delta = to.subtract(from);
++        double length = delta.length();
++        int steps = Math.max(1, (int) Math.ceil(length / CLEAR_STEP));
++        for (int i = 1; i <= steps; i++) {
++            if (!boxOpen(boxAt(from.add(delta.scale(i / (double) steps))))) return false;
++        }
++        return true;
++    }
++
++    private boolean boxOpen(AABB box) {
++        if (!level.noCollision(entity, box)) return false;
++        return !touchesHazard(box);
++    }
++
++    private boolean touchesHazard(AABB box) {
++        AABB area = box.inflate(0.3);
++        BlockPos min = BlockPos.containing(area.minX, area.minY, area.minZ);
++        BlockPos max = BlockPos.containing(area.maxX, area.maxY, area.maxZ);
++        for (BlockPos p : BlockPos.betweenClosed(min, max)) {
++            if (isHazard(level.getBlockState(p))) return true;
++        }
++        return false;
++    }
++
++    private static boolean isHazard(BlockState s) {
++        return s.is(Blocks.LAVA) || s.is(Blocks.FIRE) || s.is(Blocks.SOUL_FIRE)
++                || s.is(Blocks.MAGMA_BLOCK) || s.is(Blocks.CAMPFIRE) || s.is(Blocks.SOUL_CAMPFIRE)
++                || s.is(Blocks.SWEET_BERRY_BUSH) || s.is(Blocks.POWDER_SNOW) || s.is(Blocks.COBWEB)
++                || s.is(Blocks.CACTUS) || s.is(Blocks.WITHER_ROSE);
++    }
++
++    private Vec3 nodeCenter(long node) {
++        return new Vec3(BlockPos.getX(node) + 0.5, BlockPos.getY(node) + halfHeight, BlockPos.getZ(node) + 0.5);
++    }
++
++    private boolean nodeOpen(int x, int y, int z) {
++        if (y < level.getMinY() || y >= level.getMaxY()) return false;
++        if (level.getChunkSource().getChunkNow(x >> 4, z >> 4) == null) return false;
++        long key = BlockPos.asLong(x, y, z);
++        byte cached = openCache.getOrDefault(key, (byte) -1);
++        if (cached != -1) return cached == 1;
++        boolean open = boxOpen(boxAt(new Vec3(x + 0.5, y + halfHeight, z + 0.5)));
++        openCache.put(key, open ? (byte) 1 : (byte) 0);
++        return open;
++    }
++
++    /** Diagonal steps are only allowed if every cell they cut through is open (no corner clipping). */
++    private boolean stepOpen(int x, int y, int z, int dx, int dy, int dz) {
++        for (int ix = Math.min(0, dx); ix <= Math.max(0, dx); ix++) {
++            for (int iy = Math.min(0, dy); iy <= Math.max(0, dy); iy++) {
++                for (int iz = Math.min(0, dz); iz <= Math.max(0, dz); iz++) {
++                    if (!nodeOpen(x + ix, y + iy, z + iz)) return false;
++                }
++            }
++        }
++        return true;
++    }
++
++    /** Find an open cell at or right next to {@code center} to start/finish the search from. */
++    private long nearestOpenNode(Vec3 center) {
++        int bx = (int) Math.floor(center.x);
++        int by = (int) Math.floor(center.y - halfHeight + 0.05);
++        int bz = (int) Math.floor(center.z);
++        if (nodeOpen(bx, by, bz)) return BlockPos.asLong(bx, by, bz);
++        long best = Long.MIN_VALUE;
++        double bestDist = Double.MAX_VALUE;
++        for (int dx = -1; dx <= 1; dx++) {
++            for (int dy = -1; dy <= 2; dy++) {
++                for (int dz = -1; dz <= 1; dz++) {
++                    if (!nodeOpen(bx + dx, by + dy, bz + dz)) continue;
++                    long n = BlockPos.asLong(bx + dx, by + dy, bz + dz);
++                    double d = nodeCenter(n).distanceToSqr(center);
++                    if (d < bestDist) {
++                        bestDist = d;
++                        best = n;
++                    }
++                }
++            }
++        }
++        return best;
++    }
++
++    /**
++     * Plans a flight from {@code start} to {@code goal} (both box centers).
++     * Returns waypoints after the start, ending with {@code goal}. If the goal
++     * cannot be reached within {@code maxNodes} expansions, returns a path to
++     * the explored cell that got closest, so the caller still makes progress.
++     * Returns an empty list if no progress is possible.
++     */
++    public List<Vec3> find(Vec3 start, Vec3 goal, int maxNodes) {
++        long startNode = nearestOpenNode(start);
++        if (startNode == Long.MIN_VALUE) return List.of();
++
++        Long2DoubleOpenHashMap gScore = new Long2DoubleOpenHashMap();
++        gScore.defaultReturnValue(Double.MAX_VALUE);
++        Long2LongOpenHashMap cameFrom = new Long2LongOpenHashMap();
++        PriorityQueue<QueueEntry> open = new PriorityQueue<>((a, b) -> Double.compare(a.f(), b.f()));
++
++        gScore.put(startNode, 0.0);
++        open.add(new QueueEntry(startNode, nodeCenter(startNode).distanceTo(goal)));
++
++        long bestNode = startNode;
++        double bestH = nodeCenter(startNode).distanceTo(goal);
++        long reached = Long.MIN_VALUE;
++        int expanded = 0;
++
++        while (!open.isEmpty() && expanded < maxNodes) {
++            QueueEntry entry = open.poll();
++            long node = entry.node();
++            double g = gScore.get(node);
++            Vec3 c = nodeCenter(node);
++            double h = c.distanceTo(goal);
++            if (entry.f() > g + h + 1.0E-6) continue; // stale queue entry
++            expanded++;
++
++            if (h < bestH) {
++                bestH = h;
++                bestNode = node;
++            }
++            if (h <= 1.0 || (h <= GOAL_CHECK_RANGE && clearFlight(c, goal))) {
++                reached = node;
++                break;
++            }
++
++            int x = BlockPos.getX(node), y = BlockPos.getY(node), z = BlockPos.getZ(node);
++            for (int dx = -1; dx <= 1; dx++) {
++                for (int dy = -1; dy <= 1; dy++) {
++                    for (int dz = -1; dz <= 1; dz++) {
++                        if (dx == 0 && dy == 0 && dz == 0) continue;
++                        if (!stepOpen(x, y, z, dx, dy, dz)) continue;
++                        long next = BlockPos.asLong(x + dx, y + dy, z + dz);
++                        double ng = g + Math.sqrt(dx * dx + dy * dy + dz * dz);
++                        if (ng >= gScore.get(next)) continue;
++                        gScore.put(next, ng);
++                        cameFrom.put(next, node);
++                        open.add(new QueueEntry(next, ng + nodeCenter(next).distanceTo(goal)));
++                    }
++                }
++            }
++        }
++
++        long end = reached != Long.MIN_VALUE ? reached : bestNode;
++        if (end == startNode && reached == Long.MIN_VALUE) return List.of();
++
++        List<Vec3> raw = new ArrayList<>();
++        for (long n = end; n != startNode; n = cameFrom.get(n)) raw.add(nodeCenter(n));
++        Collections.reverse(raw);
++        if (reached != Long.MIN_VALUE) raw.add(goal);
++
++        return smooth(start, raw);
++    }
++
++    private record QueueEntry(long node, double f) {
++    }
++
++    /** String-pull: from each point jump to the farthest later waypoint in straight view. */
++    private List<Vec3> smooth(Vec3 start, List<Vec3> raw) {
++        List<Vec3> out = new ArrayList<>();
++        Vec3 from = start;
++        int i = 0;
++        while (i < raw.size()) {
++            int far = i;
++            for (int j = raw.size() - 1; j > i; j--) {
++                if (clearFlight(from, raw.get(j))) {
++                    far = j;
++                    break;
++                }
++            }
++            from = raw.get(far);
++            out.add(from);
++            i = far + 1;
++        }
++        return out;
++    }
++}
+diff --git a/src/main/java/com/spearkill/physics/PlayerPhysicsSimulator.java b/src/main/java/com/spearkill/physics/PlayerPhysicsSimulator.java
+new file mode 100644
+index 0000000..7dc8f2d
+--- /dev/null
++++ b/src/main/java/com/spearkill/physics/PlayerPhysicsSimulator.java
+@@ -0,0 +1,559 @@
++package com.spearkill.physics;
++
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.Direction;
++import net.minecraft.resources.Identifier;
++import net.minecraft.tags.FluidTags;
++import net.minecraft.util.Mth;
++import net.minecraft.world.effect.MobEffectInstance;
++import net.minecraft.world.effect.MobEffects;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.entity.LivingEntity;
++import net.minecraft.world.entity.ai.attributes.AttributeInstance;
++import net.minecraft.world.entity.ai.attributes.Attributes;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.level.block.BedBlock;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.level.block.SlimeBlock;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.material.FluidState;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.Vec3;
++import net.minecraft.world.phys.shapes.Shapes;
++import net.minecraft.world.phys.shapes.VoxelShape;
++
++import java.util.List;
++import java.util.TreeSet;
++
++/**
++ * Tick-accurate re-implementation of the vanilla 26.3 player movement step
++ * (LivingEntity.aiStep -> Player.travel -> LivingEntity.travel* -> Entity.move)
++ * that runs on a detached copy of an entity's state, so it can be stepped
++ * forward without touching the real entity.
++ *
++ * Covered: ground/air friction with block slipperiness and the FRICTION_MODIFIER /
++ * AIR_DRAG_MODIFIER / MOVEMENT_EFFICIENCY attributes, sprint speed and sprint-jump
++ * boost, jump delay, gravity (GRAVITY attribute, slow falling, levitation), block
++ * speed and jump factors, elytra flight including firework boosts, water and lava
++ * movement (swimming, dolphin's grace, depth strider), cobweb / berry bush / powder
++ * snow slowdowns, slime and bed bounces, step-up (STEP_HEIGHT), sneak edge
++ * back-off, and full voxel-shape block and entity collisions.
++ */
++public final class PlayerPhysicsSimulator {
++    private static final Identifier SPRINTING_MODIFIER_ID = Identifier.withDefaultNamespace("sprinting");
++
++    /** Player input expressed in world space, as inferred from observed motion. */
++    public static final class Input {
++        /** Horizontal world-space wish vector, length 0..1 (vanilla input after normalisation). */
++        public Vec3 wish = Vec3.ZERO;
++        /** Whether jump is held (bunny-hopping or swimming up). */
++        public boolean jump;
++        /** Yaw change per tick, used to keep elytra turns going. Decays each tick. */
++        public float yawRate;
++        /** Pitch change per tick (dive / pull-up). Decays faster than yaw. */
++        public float pitchRate;
++        /** Remaining boost ticks of each firework rocket attached to the entity. */
++        public int[] fireworks = new int[0];
++    }
++
++    private final LivingEntity entity;
++    private final Level level;
++    private final double halfWidth;
++    private final double height;
++    private final double gravity;
++    private final float jumpStrength;
++    private final float stepHeight;
++    private final float frictionModifier;
++    private final float airDragModifier;
++    private final float movementEfficiency;
++    private final float waterMovementEfficiency;
++    private final float walkSpeed;
++    private final boolean slowFalling;
++    private final MobEffectInstance levitation;
++    private final boolean dolphinsGrace;
++    private final float jumpBoost;
++    private final Input input;
++
++    public Vec3 pos;
++    public Vec3 vel;
++    public boolean onGround;
++    public boolean horizontalCollision;
++    public boolean fallFlying;
++    public boolean sprinting;
++    public boolean sneaking;
++    public boolean swimming;
++    public float yRot;
++    public float xRot;
++    private int noJumpDelay;
++    private Vec3 stuckSpeedMultiplier = Vec3.ZERO;
++
++    public PlayerPhysicsSimulator(LivingEntity entity, Vec3 pos, Vec3 vel, float yRot, float xRot, Input input) {
++        this.entity = entity;
++        this.level = entity.level();
++        this.halfWidth = entity.getBbWidth() / 2.0;
++        this.height = entity.getBbHeight();
++        this.gravity = entity.getAttributeValue(Attributes.GRAVITY);
++        this.jumpStrength = (float) entity.getAttributeValue(Attributes.JUMP_STRENGTH);
++        this.stepHeight = entity.maxUpStep();
++        this.frictionModifier = (float) entity.getAttributeValue(Attributes.FRICTION_MODIFIER);
++        this.airDragModifier = (float) entity.getAttributeValue(Attributes.AIR_DRAG_MODIFIER);
++        this.movementEfficiency = (float) entity.getAttributeValue(Attributes.MOVEMENT_EFFICIENCY);
++        this.waterMovementEfficiency = (float) entity.getAttributeValue(Attributes.WATER_MOVEMENT_EFFICIENCY);
++        this.slowFalling = entity.hasEffect(MobEffects.SLOW_FALLING);
++        this.levitation = entity.getEffect(MobEffects.LEVITATION);
++        this.dolphinsGrace = entity.hasEffect(MobEffects.DOLPHINS_GRACE);
++        this.jumpBoost = entity.getJumpBoostPower();
++        this.input = input;
++
++        this.pos = pos;
++        this.vel = vel;
++        this.yRot = yRot;
++        this.xRot = xRot;
++        this.onGround = entity.onGround();
++        this.fallFlying = entity.isFallFlying();
++        this.sprinting = entity.isSprinting();
++        this.sneaking = entity.isShiftKeyDown();
++        this.swimming = entity.isSwimming();
++
++        float speed = (float) entity.getAttributeValue(Attributes.MOVEMENT_SPEED);
++        AttributeInstance speedAttr = entity.getAttribute(Attributes.MOVEMENT_SPEED);
++        // Remote players carry the sprint flag but not always the transient sprint modifier.
++        if (sprinting && speedAttr != null && !speedAttr.hasModifier(SPRINTING_MODIFIER_ID)) speed *= 1.3F;
++        this.walkSpeed = speed;
++    }
++
++    public AABB box() {
++        return new AABB(pos.x - halfWidth, pos.y, pos.z - halfWidth, pos.x + halfWidth, pos.y + height, pos.z + halfWidth);
++    }
++
++    public Vec3 center() {
++        return new Vec3(pos.x, pos.y + height / 2.0, pos.z);
++    }
++
++    /** Max horizontal acceleration per tick for full input in the current state. */
++    public static float maxInputAccel(LivingEntity entity, boolean onGround, boolean sprinting) {
++        if (!onGround) return sprinting ? 0.025999999F : 0.02F;
++        float speed = (float) entity.getAttributeValue(Attributes.MOVEMENT_SPEED);
++        AttributeInstance attr = entity.getAttribute(Attributes.MOVEMENT_SPEED);
++        if (sprinting && attr != null && !attr.hasModifier(SPRINTING_MODIFIER_ID)) speed *= 1.3F;
++        float friction = blockFrictionBelow(entity.level(), entity.position(),
++                (float) entity.getAttributeValue(Attributes.FRICTION_MODIFIER));
++        return friction > 0.6 ? speed * (0.21600002F / (friction * friction * friction)) : speed;
++    }
++
++    /** Horizontal velocity multiplier applied at the end of a normal tick in this state. */
++    public static float horizontalDrag(LivingEntity entity, Vec3 position, boolean onGround) {
++        float airDrag = computeModifiedFriction(0.91F, (float) entity.getAttributeValue(Attributes.AIR_DRAG_MODIFIER));
++        if (!onGround) return airDrag;
++        return blockFrictionBelow(entity.level(), position, (float) entity.getAttributeValue(Attributes.FRICTION_MODIFIER)) * airDrag;
++    }
++
++    // ---------------------------------------------------------------- tick
++
++    public void tick() {
++        if (noJumpDelay > 0) noJumpDelay--;
++
++        // LivingEntity.aiStep: tiny-velocity cutoff (player branch).
++        double dx = vel.x, dy = vel.y, dz = vel.z;
++        if (vel.horizontalDistanceSqr() < 9.0E-6) {
++            dx = 0.0;
++            dz = 0.0;
++        }
++        if (Math.abs(dy) < 0.003) dy = 0.0;
++        vel = new Vec3(dx, dy, dz);
++
++        boolean inWater = isInFluid(true);
++        boolean inLava = !inWater && isInFluid(false);
++
++        if (input.jump) {
++            if (inWater || inLava) {
++                if (onGround && !inLava && fluidHeight(true) <= 0.4) {
++                    tryJump();
++                } else {
++                    vel = vel.add(0.0, 0.04F, 0.0);
++                }
++            } else {
++                tryJump();
++            }
++        } else {
++            noJumpDelay = 0;
++        }
++
++        if (fallFlying && (onGround || inWater || inLava)) fallFlying = false;
++
++        // Players hold turns for a while but level out of dives/climbs quickly.
++        yRot += input.yawRate;
++        input.yawRate *= 0.95F;
++        xRot = Mth.clamp(xRot + input.pitchRate, -90.0F, 90.0F);
++        input.pitchRate *= 0.85F;
++
++        // FireworkRocketEntity.tick: each attached rocket pushes once per tick.
++        for (int i = 0; i < input.fireworks.length; i++) {
++            if (input.fireworks[i] <= 0) continue;
++            input.fireworks[i]--;
++            if (!fallFlying) continue;
++            Vec3 look = Vec3.directionFromRotation(xRot, yRot);
++            vel = vel.add(
++                    look.x * 0.1 + (look.x * 1.5 - vel.x) * 0.5,
++                    look.y * 0.1 + (look.y * 1.5 - vel.y) * 0.5,
++                    look.z * 0.1 + (look.z * 1.5 - vel.z) * 0.5);
++        }
++
++        // Player.travel: swimming pitch steering.
++        if (swimming && inWater) {
++            double lookY = Vec3.directionFromRotation(xRot, yRot).y;
++            double mult = lookY < -0.2 ? 0.085 : 0.06;
++            if (lookY <= 0.0 || input.jump
++                    || !level.getFluidState(BlockPos.containing(pos.x, pos.y + 1.0 - 0.1, pos.z)).isEmpty()) {
++                vel = vel.add(0.0, (lookY - vel.y) * mult, 0.0);
++            }
++        }
++
++        if (inWater) travelInWater();
++        else if (inLava) travelInLava();
++        else if (fallFlying) travelFallFlying();
++        else travelInAir();
++    }
++
++    private void tryJump() {
++        if (!onGround || noJumpDelay != 0) return;
++        float jumpPower = jumpStrength * blockJumpFactor() + jumpBoost;
++        if (jumpPower <= 1.0E-5F) return;
++        vel = new Vec3(vel.x, Math.max(jumpPower, vel.y), vel.z);
++        if (sprinting) {
++            float angle = yRot * (float) (Math.PI / 180.0);
++            vel = vel.add(-Mth.sin(angle) * 0.2, 0.0, Mth.cos(angle) * 0.2);
++        }
++        noJumpDelay = 10;
++    }
++
++    // ---------------------------------------------------------------- travel modes
++
++    private void travelInAir() {
++        float blockFriction = onGround ? blockFrictionBelow(level, pos, frictionModifier) : 1.0F;
++        float speed = onGround
++                ? (blockFriction > 0.6 ? walkSpeed * (0.21600002F / (blockFriction * blockFriction * blockFriction)) : walkSpeed)
++                : (sprinting ? 0.025999999F : 0.02F);
++        moveRelative(speed);
++        move(vel);
++
++        double movementY = vel.y;
++        if (levitation != null) {
++            movementY += (0.05 * (levitation.getAmplifier() + 1) - vel.y) * 0.2;
++        } else {
++            movementY -= effectiveGravity();
++        }
++
++        float airDrag = computeModifiedFriction(0.91F, airDragModifier);
++        float friction = blockFriction * airDrag;
++        float verticalFriction = computeModifiedFriction(0.98F, airDragModifier);
++        vel = new Vec3(vel.x * friction, movementY * verticalFriction, vel.z * friction);
++    }
++
++    private void travelFallFlying() {
++        vel = updateFallFlyingMovement(vel);
++        move(vel);
++    }
++
++    private Vec3 updateFallFlyingMovement(Vec3 movement) {
++        Vec3 lookAngle = Vec3.directionFromRotation(xRot, yRot);
++        float leanAngle = xRot * (float) (Math.PI / 180.0);
++        double lookHorLength = Math.sqrt(lookAngle.x * lookAngle.x + lookAngle.z * lookAngle.z);
++        double moveHorLength = movement.horizontalDistance();
++        double g = effectiveGravity();
++        double liftForce = Mth.square(Math.cos(leanAngle));
++        movement = movement.add(0.0, g * (-1.0 + liftForce * 0.75), 0.0);
++        if (movement.y < 0.0 && lookHorLength > 0.0) {
++            double convert = movement.y * -0.1 * liftForce;
++            movement = movement.add(lookAngle.x * convert / lookHorLength, convert, lookAngle.z * convert / lookHorLength);
++        }
++        if (leanAngle < 0.0F && lookHorLength > 0.0) {
++            double convert = moveHorLength * -Mth.sin(leanAngle) * 0.04;
++            movement = movement.add(-lookAngle.x * convert / lookHorLength, convert * 3.2, -lookAngle.z * convert / lookHorLength);
++        }
++        if (lookHorLength > 0.0) {
++            movement = movement.add(
++                    (lookAngle.x / lookHorLength * moveHorLength - movement.x) * 0.1, 0.0,
++                    (lookAngle.z / lookHorLength * moveHorLength - movement.z) * 0.1);
++        }
++        return movement.multiply(0.99F, 0.98F, 0.99F);
++    }
++
++    private void travelInWater() {
++        boolean isFalling = vel.y <= 0.0;
++        double g = effectiveGravity();
++        float slowDown = sprinting ? 0.9F : 0.8F;
++        float speed = 0.02F;
++        float waterWalker = waterMovementEfficiency;
++        if (!onGround) waterWalker *= 0.5F;
++        if (waterWalker > 0.0F) {
++            slowDown += (0.54600006F - slowDown) * waterWalker;
++            speed += (walkSpeed - speed) * waterWalker;
++        }
++        if (dolphinsGrace) slowDown = 0.96F;
++
++        moveRelative(speed);
++        move(vel);
++        vel = fluidFallingAdjusted(g, isFalling, vel.multiply(slowDown, 0.8F, slowDown));
++    }
++
++    private void travelInLava() {
++        boolean isFalling = vel.y <= 0.0;
++        double g = effectiveGravity();
++        moveRelative(0.02F);
++        move(vel);
++        if (fluidHeight(false) <= 0.4) {
++            vel = fluidFallingAdjusted(g, isFalling, vel.multiply(0.5, 0.8F, 0.5));
++        } else {
++            vel = vel.scale(0.5);
++        }
++        if (g != 0.0) vel = vel.add(0.0, -g / 4.0, 0.0);
++    }
++
++    private Vec3 fluidFallingAdjusted(double g, boolean isFalling, Vec3 movement) {
++        if (g == 0.0 || sprinting) return movement;
++        double yd;
++        if (isFalling && Math.abs(movement.y - 0.005) >= 0.003 && Math.abs(movement.y - g / 16.0) < 0.003) {
++            yd = -0.003;
++        } else {
++            yd = movement.y - g / 16.0;
++        }
++        return new Vec3(movement.x, yd, movement.z);
++    }
++
++    private double effectiveGravity() {
++        return vel.y <= 0.0 && slowFalling ? Math.min(gravity, 0.01) : gravity;
++    }
++
++    private void moveRelative(float speed) {
++        Vec3 wish = input.wish;
++        double lenSqr = wish.lengthSqr();
++        if (lenSqr < 1.0E-7) return;
++        Vec3 accel = (lenSqr > 1.0 ? wish.normalize() : wish).scale(speed);
++        vel = vel.add(accel.x, 0.0, accel.z);
++    }
++
++    // ---------------------------------------------------------------- Entity.move
++
++    private void move(Vec3 delta) {
++        updateStuckMultiplier();
++        if (stuckSpeedMultiplier.lengthSqr() > 1.0E-7) {
++            delta = delta.multiply(stuckSpeedMultiplier);
++            stuckSpeedMultiplier = Vec3.ZERO;
++            vel = Vec3.ZERO;
++        }
++
++        delta = maybeBackOffFromEdge(delta);
++        Vec3 movement = collide(delta);
++        pos = pos.add(movement);
++
++        boolean xCollision = !Mth.equal(delta.x, movement.x);
++        boolean zCollision = !Mth.equal(delta.z, movement.z);
++        horizontalCollision = xCollision || zCollision;
++        boolean verticalCollision = delta.y != movement.y;
++        boolean verticalCollisionBelow = verticalCollision && delta.y < 0.0;
++        if (Math.abs(delta.y) > 0.0) onGround = verticalCollisionBelow;
++
++        // Players have zero bounciness: collided horizontal axes are zeroed.
++        if (xCollision) vel = new Vec3(0.0, vel.y, vel.z);
++        if (zCollision) vel = new Vec3(vel.x, vel.y, 0.0);
++
++        if (verticalCollision) {
++            BlockState landedOn = level.getBlockState(BlockPos.containing(pos.x, pos.y - 0.2, pos.z));
++            if (verticalCollisionBelow && !sneaking && landedOn.getBlock() instanceof SlimeBlock) {
++                if (vel.y < 0.0) vel = new Vec3(vel.x, -vel.y, vel.z);
++            } else if (verticalCollisionBelow && !sneaking && landedOn.getBlock() instanceof BedBlock) {
++                if (vel.y < 0.0) vel = new Vec3(vel.x, -vel.y * 0.66F, vel.z);
++            } else {
++                vel = new Vec3(vel.x, 0.0, vel.z);
++            }
++        }
++
++        if (onGround && !sneaking) {
++            BlockState on = level.getBlockState(BlockPos.containing(pos.x, pos.y - 0.2, pos.z));
++            if (on.getBlock() instanceof SlimeBlock) {
++                double absDeltaY = Math.abs(vel.y);
++                if (absDeltaY < 0.1) {
++                    double scale = 0.4 + absDeltaY * 0.2;
++                    vel = vel.multiply(scale, 1.0, scale);
++                }
++            }
++        }
++
++        float speedFactor = blockSpeedFactor();
++        vel = vel.multiply(speedFactor, 1.0, speedFactor);
++    }
++
++    private void updateStuckMultiplier() {
++        AABB box = box().deflate(1.0E-7);
++        BlockPos min = BlockPos.containing(box.minX, box.minY, box.minZ);
++        BlockPos max = BlockPos.containing(box.maxX, box.maxY, box.maxZ);
++        for (BlockPos p : BlockPos.betweenClosed(min, max)) {
++            BlockState state = level.getBlockState(p);
++            if (state.is(Blocks.COBWEB)) {
++                stuckSpeedMultiplier = entity.hasEffect(MobEffects.WEAVING) ? new Vec3(0.5, 0.25, 0.5) : new Vec3(0.25, 0.05F, 0.25);
++                return;
++            }
++            if (state.is(Blocks.SWEET_BERRY_BUSH)) {
++                stuckSpeedMultiplier = new Vec3(0.8F, 0.75, 0.8F);
++                return;
++            }
++            if (state.is(Blocks.POWDER_SNOW)) {
++                stuckSpeedMultiplier = new Vec3(0.9F, 1.5, 0.9F);
++                return;
++            }
++        }
++    }
++
++    private Vec3 maybeBackOffFromEdge(Vec3 delta) {
++        if (delta.y > 0.0 || !sneaking || !onGround) return delta;
++        double maxDownStep = stepHeight;
++        double deltaX = delta.x;
++        double deltaZ = delta.z;
++        double stepX = Math.signum(deltaX) * 0.05;
++        double stepZ = Math.signum(deltaZ) * 0.05;
++
++        while (deltaX != 0.0 && canFallAtLeast(deltaX, 0.0, maxDownStep)) {
++            if (Math.abs(deltaX) <= 0.05) {
++                deltaX = 0.0;
++                break;
++            }
++            deltaX -= stepX;
++        }
++        while (deltaZ != 0.0 && canFallAtLeast(0.0, deltaZ, maxDownStep)) {
++            if (Math.abs(deltaZ) <= 0.05) {
++                deltaZ = 0.0;
++                break;
++            }
++            deltaZ -= stepZ;
++        }
++        while (deltaX != 0.0 && deltaZ != 0.0 && canFallAtLeast(deltaX, deltaZ, maxDownStep)) {
++            if (Math.abs(deltaX) <= 0.05) deltaX = 0.0;
++            else deltaX -= stepX;
++            if (Math.abs(deltaZ) <= 0.05) deltaZ = 0.0;
++            else deltaZ -= stepZ;
++        }
++        return new Vec3(deltaX, delta.y, deltaZ);
++    }
++
++    private boolean canFallAtLeast(double deltaX, double deltaZ, double minHeight) {
++        AABB b = box();
++        return level.noCollision(entity, new AABB(
++                b.minX + 1.0E-7 + deltaX, b.minY - minHeight - 1.0E-7, b.minZ + 1.0E-7 + deltaZ,
++                b.maxX - 1.0E-7 + deltaX, b.minY, b.maxZ - 1.0E-7 + deltaZ));
++    }
++
++    /** Port of Entity.collide, including the multi-candidate step-up search. */
++    private Vec3 collide(Vec3 movement) {
++        AABB aabb = box();
++        Vec3 movementStep = movement.lengthSqr() == 0.0
++                ? movement
++                : collideWithShapes(movement, aabb, colliders(aabb.expandTowards(movement)));
++        boolean xCollision = movement.x != movementStep.x;
++        boolean yCollision = movement.y != movementStep.y;
++        boolean zCollision = movement.z != movementStep.z;
++        boolean onGroundAfterCollision = yCollision && movement.y < 0.0;
++
++        if (stepHeight > 0.0F && (onGroundAfterCollision || onGround) && (xCollision || zCollision)) {
++            AABB groundedAABB = onGroundAfterCollision ? aabb.move(0.0, movementStep.y, 0.0) : aabb;
++            AABB stepUpAABB = groundedAABB.expandTowards(movement.x, stepHeight, movement.z);
++            if (!onGroundAfterCollision) stepUpAABB = stepUpAABB.expandTowards(0.0, -1.0E-5F, 0.0);
++
++            List<VoxelShape> colliders = colliders(stepUpAABB);
++            float stepHeightToSkip = (float) movementStep.y;
++            for (float candidate : candidateStepUpHeights(groundedAABB, colliders, stepHeight, stepHeightToSkip)) {
++                Vec3 stepFromGround = collideWithShapes(new Vec3(movement.x, candidate, movement.z), groundedAABB, colliders);
++                if (stepFromGround.horizontalDistanceSqr() > movementStep.horizontalDistanceSqr()) {
++                    double distanceToGround = aabb.minY - groundedAABB.minY;
++                    return stepFromGround.subtract(0.0, distanceToGround, 0.0);
++                }
++            }
++        }
++        return movementStep;
++    }
++
++    private List<VoxelShape> colliders(AABB area) {
++        return Entity.collectAllColliders(entity, level, area);
++    }
++
++    private static float[] candidateStepUpHeights(AABB box, List<VoxelShape> colliders, float maxStepHeight, float stepHeightToSkip) {
++        TreeSet<Float> candidates = new TreeSet<>();
++        for (VoxelShape collider : colliders) {
++            for (double coord : collider.getCoords(Direction.Axis.Y)) {
++                float relative = (float) (coord - box.minY);
++                if (relative < 0.0F || relative == stepHeightToSkip) continue;
++                if (relative > maxStepHeight) break;
++                candidates.add(relative);
++            }
++        }
++        float[] out = new float[candidates.size()];
++        int i = 0;
++        for (float f : candidates) out[i++] = f;
++        return out;
++    }
++
++    private static Vec3 collideWithShapes(Vec3 movement, AABB box, List<VoxelShape> shapes) {
++        if (shapes.isEmpty()) return movement;
++        Vec3 resolved = Vec3.ZERO;
++        for (Direction.Axis axis : Direction.axisStepOrder(movement)) {
++            double axisMovement = movement.get(axis);
++            if (axisMovement != 0.0) {
++                double collision = Shapes.collide(axis, box.move(resolved), shapes, axisMovement);
++                resolved = resolved.with(axis, collision);
++            }
++        }
++        return resolved;
++    }
++
++    // ---------------------------------------------------------------- block / fluid queries
++
++    private static float computeModifiedFriction(float friction, float modifier) {
++        return Mth.clamp(1.0F - (1.0F - friction) * modifier, 0.0F, 1.0F);
++    }
++
++    private static float blockFrictionBelow(Level level, Vec3 position, float frictionModifier) {
++        BlockPos below = BlockPos.containing(position.x, position.y - 0.500001, position.z);
++        return computeModifiedFriction(level.getBlockState(below).getBlock().getFriction(), frictionModifier);
++    }
++
++    private float blockSpeedFactor() {
++        BlockState here = level.getBlockState(BlockPos.containing(pos));
++        float factor = here.getBlock().getSpeedFactor();
++        if (!here.is(Blocks.WATER) && !here.is(Blocks.BUBBLE_COLUMN) && factor == 1.0F) {
++            factor = level.getBlockState(BlockPos.containing(pos.x, pos.y - 0.500001, pos.z)).getBlock().getSpeedFactor();
++        }
++        return Mth.lerp(movementEfficiency, factor, 1.0F);
++    }
++
++    private float blockJumpFactor() {
++        float here = level.getBlockState(BlockPos.containing(pos)).getBlock().getJumpFactor();
++        float below = level.getBlockState(BlockPos.containing(pos.x, pos.y - 0.500001, pos.z)).getBlock().getJumpFactor();
++        return here == 1.0F ? below : here;
++    }
++
++    private boolean isInFluid(boolean water) {
++        return fluidHeight(water) > 0.0;
++    }
++
++    /** Depth of the given fluid above the bottom of the simulated box (0 if not in it). */
++    private double fluidHeight(boolean water) {
++        AABB box = box().deflate(0.001);
++        int minX = Mth.floor(box.minX), maxX = Mth.ceil(box.maxX);
++        int minY = Mth.floor(box.minY), maxY = Mth.ceil(box.maxY);
++        int minZ = Mth.floor(box.minZ), maxZ = Mth.ceil(box.maxZ);
++        double best = 0.0;
++        BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos();
++        for (int x = minX; x < maxX; x++) {
++            for (int y = minY; y < maxY; y++) {
++                for (int z = minZ; z < maxZ; z++) {
++                    p.set(x, y, z);
++                    FluidState fluid = level.getFluidState(p);
++                    if (fluid.isEmpty() || !fluid.is(water ? FluidTags.WATER : FluidTags.LAVA)) continue;
++                    double top = y + fluid.getHeight(level, p);
++                    if (top >= box.minY) best = Math.max(best, top - box.minY);
++                }
++            }
++        }
++        return best;
++    }
++}
+diff --git a/src/main/java/com/spearkill/physics/TargetMotionTracker.java b/src/main/java/com/spearkill/physics/TargetMotionTracker.java
+new file mode 100644
+index 0000000..ad5b2dd
+--- /dev/null
++++ b/src/main/java/com/spearkill/physics/TargetMotionTracker.java
+@@ -0,0 +1,290 @@
++package com.spearkill.physics;
++
++import net.minecraft.core.PositionAndRotation;
++import net.minecraft.core.component.DataComponents;
++import net.minecraft.util.Mth;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.entity.LivingEntity;
++import net.minecraft.world.entity.ai.attributes.Attributes;
++import net.minecraft.world.entity.projectile.FireworkRocketEntity;
++import net.minecraft.world.item.component.Fireworks;
++import net.minecraft.world.phys.Vec3;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Watches one target from the client and turns what the server sends us
++ * (positions, rotation, velocity, flags) into a starting state plus inferred
++ * inputs for {@link PlayerPhysicsSimulator}.
++ *
++ * Walking input is recovered by inverting the vanilla step: for a tick with
++ * drag f the horizontal displacement is d_t = d_(t-1) * f + a_t, so the input
++ * acceleration is a_t = d_t - d_(t-1) * f. Dividing by the maximum acceleration
++ * for the current state gives the world-space wish vector the player is holding.
++ *
++ * For fall-flying players the server sends the exact end-of-tick velocity
++ * alongside every position update, which is used directly as the start state.
++ */
++public final class TargetMotionTracker {
++    /** Mean of nextInt(6) + nextInt(7) in FireworkRocketEntity's lifetime roll. */
++    private static final double FIREWORK_LIFETIME_RANDOM_MEAN = 5.5;
++
++    private int trackedId = -1;
++    private int lastTick = -1;
++    private int lastChangeTick = -1;
++    private Vec3 lastPos;
++    private Vec3 lastDisp = Vec3.ZERO;
++    private Vec3 wish = Vec3.ZERO;
++    private boolean lastOnGround;
++    private boolean lastFallFlying;
++    private int lastJumpTick = -1000;
++
++    private float lastYaw;
++    private float lastPitch;
++    private int lastRotChangeTick = -1;
++    private float yawRate;
++    private float pitchRate;
++
++    // Written from the network thread, read on the client thread.
++    private volatile int serverVelocityId = -1;
++    private volatile Vec3 serverVelocity;
++    private volatile boolean serverVelocityFresh;
++    private Vec3 elytraVelocity;
++    private int elytraVelocityTick = -1000;
++
++    private int cacheTick = -1;
++    private int cacheId = -1;
++    private int cacheTicks = -1;
++    private int cacheLead = -1;
++    private List<Vec3> cachedPath;
++
++    public void reset() {
++        trackedId = -1;
++        lastTick = -1;
++        lastChangeTick = -1;
++        lastPos = null;
++        lastDisp = Vec3.ZERO;
++        wish = Vec3.ZERO;
++        lastJumpTick = -1000;
++        lastRotChangeTick = -1;
++        yawRate = 0.0F;
++        pitchRate = 0.0F;
++        serverVelocityFresh = false;
++        serverVelocity = null;
++        elytraVelocity = null;
++        elytraVelocityTick = -1000;
++        cachedPath = null;
++        cacheTick = -1;
++    }
++
++    /** Called from the packet listener with the raw (un-smoothed) velocity from ClientboundSetEntityMotionPacket. */
++    public void onServerVelocity(int entityId, Vec3 movement) {
++        serverVelocity = movement;
++        serverVelocityId = entityId;
++        serverVelocityFresh = true;
++    }
++
++    /** Latest server-authoritative position (interpolation target), not the smoothed render position. */
++    public static Vec3 serverPos(Entity e) {
++        PositionAndRotation target = e.getInterpolation().target();
++        return target != null ? target.position() : e.position();
++    }
++
++    private static float serverYaw(Entity e) {
++        PositionAndRotation target = e.getInterpolation().target();
++        return target != null ? target.yRot() : e.getYRot();
++    }
++
++    private static float serverPitch(Entity e) {
++        PositionAndRotation target = e.getInterpolation().target();
++        return target != null ? target.xRot() : e.getXRot();
++    }
++
++    /** Feed one observation. Safe to call several times per tick; only the first call each tick counts. */
++    public void observe(LivingEntity target, int tick) {
++        if (target.getId() != trackedId) {
++            reset();
++            trackedId = target.getId();
++        }
++        if (tick == lastTick) return;
++
++        if (serverVelocityFresh && serverVelocityId == trackedId) {
++            serverVelocityFresh = false;
++            elytraVelocity = serverVelocity;
++            elytraVelocityTick = tick;
++        }
++
++        Vec3 pos = serverPos(target);
++        float yaw = serverYaw(target);
++        float pitch = serverPitch(target);
++        boolean onGround = target.onGround();
++        boolean fallFlying = target.isFallFlying();
++
++        if (lastPos == null) {
++            lastPos = pos;
++            lastTick = tick;
++            lastChangeTick = tick;
++            lastYaw = yaw;
++            lastPitch = pitch;
++            lastRotChangeTick = tick;
++            lastOnGround = onGround;
++            lastFallFlying = fallFlying;
++            return;
++        }
++        lastTick = tick;
++
++        updateRotationRates(yaw, pitch, tick);
++
++        // Players are tracked every other tick, so a repeated position usually just
++        // means no packet arrived yet. Treat it as a real stop after 3 ticks.
++        int elapsed = tick - lastChangeTick;
++        if (pos.equals(lastPos) && elapsed < 3) return;
++        if (elapsed <= 0) return;
++
++        Vec3 disp = pos.subtract(lastPos).scale(1.0 / elapsed);
++        if (disp.lengthSqr() > 100.0) {
++            // Teleport / respawn: start over from here.
++            lastPos = pos;
++            lastChangeTick = tick;
++            lastDisp = Vec3.ZERO;
++            wish = Vec3.ZERO;
++            return;
++        }
++
++        if (lastOnGround && disp.y > 0.2 && !fallFlying) lastJumpTick = tick;
++
++        if (!fallFlying && !lastFallFlying) {
++            float drag = PlayerPhysicsSimulator.horizontalDrag(target, lastPos, lastOnGround);
++            Vec3 dH = new Vec3(disp.x, 0.0, disp.z);
++            Vec3 pH = new Vec3(lastDisp.x, 0.0, lastDisp.z);
++            Vec3 accel = dH.subtract(pH.scale(drag));
++            float maxAccel = PlayerPhysicsSimulator.maxInputAccel(target, lastOnGround, target.isSprinting());
++            Vec3 sample = maxAccel > 1.0E-6 ? accel.scale(1.0 / maxAccel) : Vec3.ZERO;
++            if (sample.lengthSqr() > 1.0) sample = sample.normalize();
++            // A horizontal collision eats displacement and looks like braking; don't learn from it.
++            if (!target.horizontalCollision) wish = wish.lerp(sample, 0.5);
++        } else {
++            wish = Vec3.ZERO;
++        }
++
++        lastDisp = disp;
++        lastPos = pos;
++        lastChangeTick = tick;
++        lastOnGround = onGround;
++        lastFallFlying = fallFlying;
++    }
++
++    /**
++     * Rotation arrives with position updates (every 2 ticks for players), so a
++     * rate is measured over the ticks since the rotation last changed rather
++     * than per client tick, which would average in a zero every other tick.
++     */
++    private void updateRotationRates(float yaw, float pitch, int tick) {
++        int since = tick - lastRotChangeTick;
++        if (since <= 0) return;
++        boolean changed = yaw != lastYaw || pitch != lastPitch;
++        if (changed) {
++            float yawSample = Mth.wrapDegrees(yaw - lastYaw) / since;
++            float pitchSample = (pitch - lastPitch) / since;
++            yawRate = Mth.lerp(0.6F, yawRate, yawSample);
++            pitchRate = Mth.lerp(0.6F, pitchRate, pitchSample);
++            lastYaw = yaw;
++            lastPitch = pitch;
++            lastRotChangeTick = tick;
++        } else if (since >= 3) {
++            // No rotation update for longer than the send interval: they stopped turning.
++            yawRate = 0.0F;
++            pitchRate = 0.0F;
++            lastRotChangeTick = tick;
++        }
++    }
++
++    /**
++     * Bounding-box centers of the predicted path; index i is i+1 ticks after
++     * "now + leadTicks". {@code leadTicks} skips ahead first, e.g. to cover ping.
++     * Cached per tick.
++     */
++    public List<Vec3> predict(LivingEntity target, int tick, int ticks, int leadTicks) {
++        if (cachedPath != null && cacheTick == tick && cacheId == target.getId()
++                && cacheTicks == ticks && cacheLead == leadTicks) {
++            return cachedPath;
++        }
++
++        PlayerPhysicsSimulator.Input input = new PlayerPhysicsSimulator.Input();
++        input.wish = wish;
++        input.yawRate = yawRate;
++        input.pitchRate = pitchRate;
++        boolean moving = wish.lengthSqr() > 0.04 || lastDisp.horizontalDistanceSqr() > 0.01;
++        input.jump = moving && tick - lastJumpTick <= 14;
++        input.fireworks = fireworkBoosts(target);
++
++        PlayerPhysicsSimulator sim = new PlayerPhysicsSimulator(
++                target, serverPos(target), startVelocity(target, tick), serverYaw(target), serverPitch(target), input);
++
++        // Catch the state up to "now" (ticks since the last server update), then
++        // skip ahead by the requested lead (ping compensation).
++        int stale = lastChangeTick >= 0 ? Math.min(Math.max(tick - lastChangeTick, 0), 3) : 0;
++        for (int i = 0; i < stale + Math.max(leadTicks, 0); i++) sim.tick();
++
++        List<Vec3> path = new ArrayList<>(ticks);
++        for (int i = 0; i < ticks; i++) {
++            sim.tick();
++            path.add(sim.center());
++        }
++
++        cachedPath = path;
++        cacheTick = tick;
++        cacheId = target.getId();
++        cacheTicks = ticks;
++        cacheLead = leadTicks;
++        return path;
++    }
++
++    /**
++     * End-of-tick velocity the server holds. Fall-flying: the exact value from the
++     * last motion packet if it came with the current position. Otherwise rebuilt
++     * from the last observed displacement by re-applying the post-move drag.
++     */
++    private Vec3 startVelocity(LivingEntity target, int tick) {
++        if (target.isFallFlying()) {
++            boolean fresh = elytraVelocity != null && elytraVelocityTick >= lastChangeTick - 1 && tick - elytraVelocityTick <= 4;
++            return fresh ? elytraVelocity : lastDisp;
++        }
++        float drag = PlayerPhysicsSimulator.horizontalDrag(target, lastPos != null ? lastPos : target.position(), target.onGround());
++        double g = target.getAttributeValue(Attributes.GRAVITY);
++        double vy;
++        if (target.isInWater() || target.isInLava()) vy = lastDisp.y * 0.8;
++        else if (target.onGround()) vy = -g * 0.98;
++        else vy = (lastDisp.y - g) * 0.98;
++        return new Vec3(lastDisp.x * drag, vy, lastDisp.z * drag);
++    }
++
++    /**
++     * Remaining boost ticks for each rocket currently attached to the target.
++     * A rocket counts if it is attached to an entity and was fired by the target
++     * (or, with no owner known, is sitting right on them). Lifetime follows
++     * FireworkRocketEntity: 10 * (flight_duration + 1) + nextInt(6) + nextInt(7).
++     */
++    private static int[] fireworkBoosts(LivingEntity target) {
++        if (!target.isFallFlying()) return new int[0];
++        List<Integer> remaining = new ArrayList<>();
++        for (Entity e : target.level().getEntities(target, target.getBoundingBox().inflate(3.0),
++                e -> e instanceof FireworkRocketEntity)) {
++            FireworkRocketEntity rocket = (FireworkRocketEntity) e;
++            // isAttachedToEntity() is private; this public check is
++            // "distance < 4096 && !isAttachedToEntity()", so at 0 it is exactly !attached.
++            if (rocket.shouldRenderAtSqrDistance(0.0)) continue;
++            Entity owner = rocket.getOwner();
++            if (owner != null ? owner != target : rocket.distanceTo(target) > 1.5) continue;
++
++            Fireworks fireworks = rocket.getItem().get(DataComponents.FIREWORKS);
++            int flight = fireworks != null ? fireworks.flightDuration() : 1;
++            double expectedLifetime = 10.0 * (flight + 1) + FIREWORK_LIFETIME_RANDOM_MEAN;
++            remaining.add(Math.max(1, (int) Math.round(expectedLifetime - rocket.tickCount)));
++        }
++        int[] out = new int[remaining.size()];
++        for (int i = 0; i < out.length; i++) out[i] = remaining.get(i);
++        return out;
++    }
++}
