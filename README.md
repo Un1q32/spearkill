@@ -1,6 +1,6 @@
 # Spear Lunge
 
-A Meteor Client addon for Minecraft **26.3**, based on Trouser-Streak's `SpearKill`.
+A Meteor Client addon for Minecraft **26.3 and 26.4.1**, based on Trouser-Streak's `SpearKill`.
 
 The base Lunge/Blink module plus:
 

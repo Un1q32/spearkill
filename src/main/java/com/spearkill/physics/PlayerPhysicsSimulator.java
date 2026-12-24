@@ -184,7 +184,7 @@ public final class PlayerPhysicsSimulator {
         // Players hold turns for a while but level out of dives/climbs quickly.
         yRot += input.yawRate;
         input.yawRate *= 0.95F;
-        xRot = Mth.clamp(xRot + input.pitchRate, -90.0F, 90.0F);
+        xRot = Math.clamp(xRot + input.pitchRate, -90.0F, 90.0F);
         input.pitchRate *= 0.85F;
 
         // FireworkRocketEntity.tick: each attached rocket pushes once per tick.
@@ -508,7 +508,7 @@ public final class PlayerPhysicsSimulator {
     // ---------------------------------------------------------------- block / fluid queries
 
     private static float computeModifiedFriction(float friction, float modifier) {
-        return Mth.clamp(1.0F - (1.0F - friction) * modifier, 0.0F, 1.0F);
+        return Math.clamp(1.0F - (1.0F - friction) * modifier, 0.0F, 1.0F);
     }
 
     private static float blockFrictionBelow(Level level, Vec3 position, float frictionModifier) {

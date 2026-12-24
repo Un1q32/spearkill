@@ -1105,7 +1105,7 @@ public class SpearLunge extends Module {
         double falloff = leadFalloff.get();
         if (falloff <= 0.0) return predicted;
         double distance = mc.player.getEyePosition().distanceTo(center);
-        double factor = Mth.clamp(distance / falloff, 0.0, 1.0);
+        double factor = Math.clamp(distance / falloff, 0.0, 1.0);
         return center.add(predicted.subtract(center).scale(factor));
     }
 
@@ -1174,7 +1174,7 @@ public class SpearLunge extends Module {
                 if (slack <= 0.0) {
                     // Interpolate between the last unreachable and first reachable tick.
                     double t = previousSlack / (previousSlack - slack);
-                    intercept = previous.lerp(point, Mth.clamp(t, 0.0, 1.0));
+                    intercept = previous.lerp(point, Math.clamp(t, 0.0, 1.0));
                     break;
                 }
                 previous = point;
@@ -1192,7 +1192,7 @@ public class SpearLunge extends Module {
         PlayerInfo info = mc.getConnection().getPlayerInfo(mc.player.getUUID());
         if (info == null) return 0;
         double ticks = info.getLatency() / 50.0 * (pingCompensation.get() / 100.0);
-        return (int) Mth.clamp(Math.round(ticks), 0, 20);
+        return (int) Math.clamp(Math.round(ticks), 0, 20);
     }
 
     private Vec3 capElytraLead(Entity target, Vec3 center, Vec3 eye, Vec3 lead) {
@@ -1387,7 +1387,7 @@ public class SpearLunge extends Module {
         if (mc.level == null) return true;
         Vec3 pos = center.subtract(0.0, mc.player.getBbHeight() / 2.0, 0.0);
 
-        double clampedY = Mth.clamp(pos.y, mc.level.getMinY(), mc.level.getMaxY() - 1);
+        double clampedY = Math.clamp(pos.y, mc.level.getMinY(), mc.level.getMaxY() - 1);
         if (clampedY != pos.y) return true;
 
         BlockPos floored = BlockPos.containing(pos);
@@ -1663,11 +1663,11 @@ public class SpearLunge extends Module {
             if (!box.contains(eye) && box.clip(eye, eye.add(look.scale(distance + 4.0))).isEmpty()) {
                 // Angle to the part of the hitbox nearest the crosshair, so big or close mobs aren't penalized.
                 Vec3 onRay = eye.add(look.scale(distance));
-                Vec3 nearest = new Vec3(Mth.clamp(onRay.x, box.minX, box.maxX),
-                        Mth.clamp(onRay.y, box.minY, box.maxY),
-                        Mth.clamp(onRay.z, box.minZ, box.maxZ)).subtract(eye);
+                Vec3 nearest = new Vec3(Math.clamp(onRay.x, box.minX, box.maxX),
+                        Math.clamp(onRay.y, box.minY, box.maxY),
+                        Math.clamp(onRay.z, box.minZ, box.maxZ)).subtract(eye);
                 if (!isOnScreen(nearest)) continue;
-                angle = Math.acos(Mth.clamp(nearest.normalize().dot(look), -1.0, 1.0));
+                angle = Math.acos(Math.clamp(nearest.normalize().dot(look), -1.0, 1.0));
             }
             candidates.add(new Candidate(e, angle, distance));
         }
