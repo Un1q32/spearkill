@@ -5,6 +5,7 @@ package com.spearkill.modules;
 
 import com.spearkill.physics.FlightPathfinder;
 import com.spearkill.physics.TargetMotionTracker;
+import meteordevelopment.meteorclient.events.entity.player.SendMovementPacketsEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
@@ -14,9 +15,12 @@ import meteordevelopment.meteorclient.systems.friends.Friends;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
 import meteordevelopment.meteorclient.utils.Utils;
+import meteordevelopment.meteorclient.utils.player.Rotations;
 import meteordevelopment.meteorclient.utils.render.color.SettingColor;
 import meteordevelopment.orbit.EventHandler;
+import meteordevelopment.orbit.EventPriority;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.client.multiplayer.PlayerInfo;
@@ -26,13 +30,14 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.component.KineticWeapon;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
-import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
@@ -82,6 +87,20 @@ public class SpearLunge extends Module {
             .name("Ignore Friends")
             .description("Do not Spear Kill friends.")
             .defaultValue(false)
+            .build()
+    );
+
+    private final Setting<Boolean> silentAim = sgGeneral.add(new BoolSetting.Builder()
+            .name("Silent Aim")
+            .description("Aim at the target only in the packets sent to the server. Your camera stays free. Off = lock the camera on.")
+            .defaultValue(true)
+            .build()
+    );
+
+    private final Setting<Boolean> lockOn = sgGeneral.add(new BoolSetting.Builder()
+            .name("Lock On")
+            .description("Stay on one target until it dies, leaves range, or you let go of right click, wherever you look. Off = go for whoever is closest to your crosshair on every pass.")
+            .defaultValue(true)
             .build()
     );
 
@@ -371,6 +390,9 @@ public class SpearLunge extends Module {
     private double lastTargetDistance = Double.MAX_VALUE;
     private boolean wasApproaching = false;
     private Entity killtarget;
+    private Entity pickedTarget = null;
+    private int lockedId = -1;
+    private int pickTick = -1;
     private int blinkChargeTicks = 0;
     private int flushCooldown = 0;
     private boolean firstPhase = false;
@@ -391,6 +413,44 @@ public class SpearLunge extends Module {
     private Vec3 flightPathGoal = null;
     private int steerTick = -1;
     private Vec3 steerVelocity = null;
+    private Vec3 flightPathPlannedGoal = null;
+    private boolean flightPathReaches = true;
+    private boolean diving = false;
+    private int skipAboveUntil = -1;
+    private int aboveCheckTick = -1;
+    private boolean aboveCheckResult = false;
+    private int chaseActualUntil = -1;
+    private int forcePathUntil = -1;
+    private int lungeTick = -1;
+    private Vec3 lungePos = null;
+    private Vec3 previousLungePos = null;
+    private int stuckTicks = 0;
+    private int stuckCount = 0;
+    /** Contact distance for this pass; shorter than Stop Distance when there was no room to back off. */
+    private double passStopDistance = -1.0;
+    private Vec3 retreatPoint = null;
+    private float aimYaw;
+    private float aimPitch;
+    /** aimYaw/aimPitch hold a silent aim for the current charge. */
+    private boolean aimSet = false;
+    /** The silent aim was updated since the last movement packet. */
+    private boolean aimPending = false;
+    private Vec3 retreatLastPos = null;
+    private int retreatStall = 0;
+    private static final int STUCK_TICKS = 4;
+    /** Center-to-center distance to end a lunge at: just outside the spear's 2-block minimum range. */
+    private static final double ATTACK_STANDOFF = 2.4;
+    /** Spear max reach; the server adds this tick's forward movement to it. */
+    private static final double SPEAR_REACH = 4.5;
+    /** The server ignores repeat contacts with the same entity for this long. */
+    private static final int STAB_COOLDOWN = 10;
+    /** Vanilla rejects more than 10 blocks per move packet; leave room for walking input. */
+    private static final double MAX_LUNGE_STEP = 9.75;
+    /** When two move packets land in one server tick the limit drops to about 7 blocks each. */
+    private static final double MAX_RETREAT_STEP = 7.0;
+    private int nextStabTick = 0;
+    private Vec3 lastSentPos = null;
+    private int lastSentTick = -1;
     private static final double FROM_ABOVE_MAX_FALL_STEP = 2.5;
 
     public SpearLunge() {
@@ -433,7 +493,36 @@ public class SpearLunge extends Module {
         motionTracker.reset();
         renderPath = null;
         renderIntercept = null;
+        aimSet = false;
+        aimPending = false;
+        pickedTarget = null;
+        pickTick = -1;
+        lockedId = -1;
+        resetPass();
+    }
+
+    /** Forget everything about the current pass (target changed, died, or the spear was lowered). */
+    private void resetPass() {
+        firstPhase = false;
+        aboveTargetPos = null;
+        diving = false;
+        skipAboveUntil = -1;
+        aboveCheckTick = -1;
+        chaseActualUntil = -1;
+        forcePathUntil = -1;
+        nextStabTick = 0;
+        passStopDistance = -1.0;
+        stuckCount = 0;
+        retreatPoint = null;
+        resetProgress();
         clearFlightPath();
+    }
+
+    private void resetProgress() {
+        lungeTick = -1;
+        lungePos = null;
+        previousLungePos = null;
+        stuckTicks = 0;
     }
 
     private void clearFlightPath() {
@@ -441,6 +530,8 @@ public class SpearLunge extends Module {
         flightPathIndex = 0;
         flightPathTick = -1000;
         flightPathGoal = null;
+        flightPathPlannedGoal = null;
+        flightPathReaches = true;
         steerTick = -1;
         steerVelocity = null;
     }
@@ -462,13 +553,19 @@ public class SpearLunge extends Module {
             if (killtarget instanceof LivingEntity living && living.isAlive()) {
                 motionTracker.observe(living, mc.player.tickCount);
             }
-            handleFromAboveFall();
+            if (currentlyCharging && killtarget != null) {
+                rechargeIfSpent();
+                currentlyCharging = isUsingSpear();
+            }
+            // Also steer from the tick itself, so low FPS can't reuse a stale velocity.
+            updateLunge();
             if (currentlyCharging && retreating) {
                 handleReengage();
             } else if (!currentlyCharging) {
                 retreating = false;
                 retreatTicks = 0;
             }
+            handleFromAboveFall();
             return;
         }
 
@@ -476,14 +573,17 @@ public class SpearLunge extends Module {
 
         if (currentlyCharging) {
             blinkChargeTicks++;
-            if (killtarget == null || !killtarget.isAlive() || !canSeeTarget(killtarget)) {
+            if (killtarget == null || !killtarget.isAlive()
+                    || (isLockedOn() ? mc.player.distanceTo(killtarget) > maxrange.get() : !isAnyPartVisible(killtarget))) {
                 killtarget = target();
+                lockedId = killtarget != null ? killtarget.getId() : -1;
                 lastTargetDistance = killtarget != null ? mc.player.distanceTo(killtarget) : Double.MAX_VALUE;
                 wasApproaching = false;
             }
         } else {
             blinkChargeTicks = 0;
             killtarget = null;
+            lockedId = -1;
             lastTargetDistance = Double.MAX_VALUE;
             wasApproaching = false;
         }
@@ -533,6 +633,9 @@ public class SpearLunge extends Module {
                     flushCooldown = blinkLungeTicks.get();  // Wait same amount as lunge delay before lunging again
                 }
 
+                // Next pass: closest to the crosshair
+                repickTarget();
+
                 // Restart blink for continuous damage
                 isBlinking = true;
                 startPos = new Vec3(mc.player.getX(), mc.player.getY(), mc.player.getZ());
@@ -547,34 +650,63 @@ public class SpearLunge extends Module {
             }
         }
     }
+    private void startRetreat() {
+        Vec3 here = mc.player.getBoundingBox().getCenter();
+        FlightPathfinder finder = new FlightPathfinder(mc.level, mc.player);
+        Vec3 threat = finder.nearestFit(killtarget.getBoundingBox().getCenter());
+        resetPass();
+        retreatPoint = finder.findRetreat(here, threat, retreatDistance.get());
+        retreatLastPos = null;
+        retreatStall = 0;
+        retreating = true;
+        retreatTicks = 0;
+    }
+
+    private void endRetreat() {
+        retreating = false;
+        retreatTicks = 0;
+        retreatPoint = null;
+        resetProgress();
+        // A new pass goes for whatever is closest to the crosshair now.
+        repickTarget();
+        if (killtarget != null) {
+            // In a tight space we may still be inside Stop Distance. Shrink it for
+            // this pass, or we would "arrive" before ever moving and retreat forever.
+            double gap = Math.sqrt(mc.player.getBoundingBox().distanceToSqr(killtarget.getBoundingBox()));
+            passStopDistance = Math.min(stopDistance.get(), gap * 0.5);
+        }
+    }
+
     private void handleReengage() {
-        if (killtarget == null || !killtarget.isAlive()) {
+        if (killtarget == null || !killtarget.isAlive() || retreatPoint == null) {
             retreating = false;
             retreatTicks = 0;
             return;
         }
 
+        Vec3 here = mc.player.getBoundingBox().getCenter();
         double distance = mc.player.getEyePosition().distanceTo(killtarget.getBoundingBox().getCenter());
         rotateToTarget(killtarget);
 
-        if (distance < retreatDistance.get()) {
-            Vec3 center = killtarget.getBoundingBox().getCenter();
-            Vec3 away = new Vec3(mc.player.getX() - center.x, 0, mc.player.getZ() - center.z);
-            if (away.lengthSqr() > 1.0E-6) {
-                mc.player.setSprinting(true);
-                mc.player.setDeltaMovement(away.normalize().scale(retreatSpeed.get()));
-            } else {
-                mc.player.setDeltaMovement(0, 0, 0);
-            }
-        } else {
+        Vec3 toPoint = retreatPoint.subtract(here);
+        double remaining = toPoint.length();
+        if (retreatLastPos != null && here.distanceTo(retreatLastPos) < 0.1) retreatStall++;
+        else retreatStall = 0;
+        retreatLastPos = here;
+
+        // Backed off as far as there is room for, or something is holding us.
+        boolean done = distance >= retreatDistance.get() || remaining < 0.3 || retreatStall >= 3;
+        if (done) {
             mc.player.setDeltaMovement(0, 0, 0);
+        } else {
+            FlightPathfinder finder = new FlightPathfinder(mc.level, mc.player);
+            Vec3 step = FlightPathfinder.step(here, retreatPoint, Math.min(Math.min(retreatSpeed.get(), MAX_RETREAT_STEP), remaining));
+            mc.player.setSprinting(true);
+            mc.player.setDeltaMovement(finder.safeStep(here, step, retreatPoint));
         }
 
         retreatTicks++;
-        if ((distance >= retreatDistance.get() && retreatTicks >= reengageDelay.get()) || retreatTicks > 40) {
-            retreating = false;
-            retreatTicks = 0;
-        }
+        if ((done && retreatTicks >= reengageDelay.get()) || retreatTicks > 40) endRetreat();
     }
 
     private void handleFromAboveFall() {
@@ -619,29 +751,7 @@ public class SpearLunge extends Module {
         if (mode.get() == Mode.Lunge) {
             drawPrediction(event);
             drawFlightPath(event);
-            if (retreating) return;
-            if (currentlyCharging) {
-                if (killtarget == null) killtarget = target();
-                if (killtarget != null && !killtarget.isAlive()) {
-                    if (stop.get()) {
-                        mc.player.setDeltaMovement(0, 0, 0);
-                        mc.player.setSprinting(false);
-                    }
-                    killtarget = null;
-                    firstPhase = false;
-                    aboveTargetPos = null;
-                }
-                if (killtarget == null || !(killtarget instanceof LivingEntity)) return;
-                if (!isValidTarget(killtarget)) return;
-                LUNGE();
-            } else {
-                killtarget = null;
-                firstPhase = false;
-                aboveTargetPos = null;
-                retreating = false;
-                retreatTicks = 0;
-                clearFlightPath();
-            }
+            updateLunge();
             return;
         }
 
@@ -654,52 +764,82 @@ public class SpearLunge extends Module {
         if (currentlyCharging && blinkLunge.get() && killtarget != null && flushCooldown == 0) {
             if (blinkChargeTicks >= blinkLungeTicks.get()) {
                 rotateToTarget(killtarget);
-                Vec3 viewDir = Vec3.directionFromRotation(mc.player.getXRot(), mc.player.getYRot());
+                Vec3 viewDir = Vec3.directionFromRotation(sentPitch(), sentYaw());
                 mc.player.setSprinting(true);
                 mc.player.setDeltaMovement(viewDir.scale(blinkLungeStrength.get()));
             }
         }
     }
 
+    private void updateLunge() {
+        if (!currentlyCharging) {
+            killtarget = null;
+            lockedId = -1;
+            retreating = false;
+            retreatTicks = 0;
+            resetPass();
+            return;
+        }
+        if (retreating) return;
+        if (killtarget != null && !killtarget.isAlive()) {
+            if (stop.get()) {
+                mc.player.setDeltaMovement(0, 0, 0);
+                mc.player.setSprinting(false);
+            }
+            killtarget = null;
+            resetPass();
+        }
+        if (isLockedOn() && mc.player.distanceTo(killtarget) > maxrange.get()) {
+            killtarget = null;
+            lockedId = -1;
+            resetPass();
+        }
+        if (killtarget == null) {
+            killtarget = target();
+        } else if (silentAim.get() && mc.player.getTicksUsingItem() <= currentReadyTicks()) {
+            // Still charging: follow the crosshair. Once we launch, the target is locked for
+            // the pass. (With the camera locked on, the crosshair is ours, not the player's.)
+            repickTarget();
+        }
+        if (!(killtarget instanceof LivingEntity) || !isValidTarget(killtarget)) return;
+        LUNGE();
+    }
+
     private void LUNGE() {
-        int readyTicks = mc.player.getUsedItemHand() == InteractionHand.MAIN_HAND
-                ? getReadyTicks(mc.player.getMainHandItem().getItem())
-                : getReadyTicks(mc.player.getOffhandItem().getItem());
+        int readyTicks = currentReadyTicks();
 
         updateTargetVelocity(killtarget);
         if (killtarget instanceof LivingEntity living) motionTracker.observe(living, mc.player.tickCount);
         Vec3 predictedTarget = predictedTargetCenter(killtarget);
-        // Movement goes for the lead point; aim switches to the real hitbox up close,
-        // because the stab is along the look direction.
-        double hitboxDistance = mc.player.getEyePosition().distanceTo(killtarget.getBoundingBox().getCenter());
-        if (hitboxDistance <= hitboxAimRange.get()) {
-            rotateToTarget(killtarget);
-        } else {
-            rotateToPoint(predictedTarget);
-        }
+        aimForStab(predictedTarget);
 
         if (mc.player.getTicksUsingItem() > readyTicks) {
-            AABB playerBox = mc.player.getBoundingBox().inflate(stopDistance.get());
-            AABB targetBox = killtarget.getBoundingBox();
-            boolean atTarget = playerBox.intersects(targetBox);
+            // Launching: from here on this is the target.
+            lockedId = killtarget.getId();
+            trackProgress();
 
-            if (atTarget) {
-                if (reengage.get() && killtarget.isAlive()) {
-                    retreating = true;
-                    retreatTicks = 0;
-                } else if (stop.get()) {
-                    killtarget = null;
-                    mc.player.setDeltaMovement(0, 0, 0);
-                    mc.player.setSprinting(false);
+            if (madeContact(killtarget)) {
+                if (reengage.get()) {
+                    startRetreat();
+                } else {
+                    if (stop.get()) {
+                        killtarget = null;
+                        mc.player.setDeltaMovement(0, 0, 0);
+                        mc.player.setSprinting(false);
+                    }
+                    resetPass();
                 }
-                firstPhase = false;
-                aboveTargetPos = null;
                 return;
             }
 
-            double lungeSpeed = getLungeStrength.get();
+            if (stuckTicks >= STUCK_TICKS && handleStuck()) return;
 
-            if (killtarget == null) return;
+            double lungeSpeed = getLungeStrength.get();
+            // 10 is right on the server's limit. Anything higher was chosen on purpose.
+            if (lungeSpeed <= 10.0) lungeSpeed = Math.min(lungeSpeed, MAX_LUNGE_STEP);
+
+            int tick = mc.player.tickCount;
+            Vec3 chasePoint = tick < chaseActualUntil ? killtarget.getBoundingBox().getCenter() : predictedTarget;
 
             boolean elytraTarget = isElytraTarget(killtarget);
             if (elytraTarget) {
@@ -715,26 +855,47 @@ public class SpearLunge extends Module {
                 fromAboveFallGuard = true;
             }
             Vec3 velocity;
-            if (directionMode == lungeMode.DirectionBased) {
-                velocity = flyTo(predictedTarget, lungeSpeed);
-            } else {
+            boolean goAbove = directionMode != lungeMode.DirectionBased && !diving && tick >= skipAboveUntil;
+            if (goAbove) {
                 if (!firstPhase || aboveTargetPos == null) {
                     aboveTargetPos = new Vec3(predictedTarget.x, predictedTarget.y + aboveHeight.get(), predictedTarget.z);
                     firstPhase = true;
+                    aboveCheckTick = -1;
+                }
+                if (aboveCheckTick != tick) {
+                    boolean radiusCheck = directionMode == lungeMode.Auto_FromAboveFirst && checkdistanceinvalid.get();
+                    aboveCheckResult = isFromAbovePathValid(aboveTargetPos, killtarget, radiusCheck);
+                    aboveCheckTick = tick;
                 }
 
-                double distToAbove = mc.player.position().distanceTo(aboveTargetPos);
-                boolean radiusCheck = directionMode == lungeMode.Auto_FromAboveFirst && checkdistanceinvalid.get();
-                boolean aboveValid = isFromAbovePathValid(aboveTargetPos, killtarget, radiusCheck);
-
-                if (!aboveValid || distToAbove < aboveHeightdistance.get()) {
-                    // Above approach is blocked, or we are there: go for the target,
-                    // pathing around anything in the way.
-                    firstPhase = false;
-                    velocity = flyTo(predictedTarget, lungeSpeed);
-                } else {
-                    velocity = flyTo(aboveTargetPos, lungeSpeed);
+                if (!aboveCheckResult) {
+                    // Blocked. Don't flip back to it the moment a gap opens overhead.
+                    skipAboveUntil = tick + 20;
+                    goAbove = false;
+                } else if (mc.player.getBoundingBox().getCenter().distanceTo(aboveTargetPos) < aboveHeightdistance.get()) {
+                    // We're there. Commit to the dive until this pass ends; re-checking the
+                    // distance would send us back up as soon as we left the trigger radius.
+                    diving = true;
+                    goAbove = false;
                 }
+            }
+
+            if (goAbove) {
+                velocity = flyTo(aboveTargetPos, lungeSpeed, true);
+                if (!flightPathReaches) {
+                    skipAboveUntil = tick + 40;
+                    goAbove = false;
+                    clearFlightPath();
+                }
+            } else {
+                velocity = null;
+            }
+            if (!goAbove) {
+                firstPhase = false;
+                aboveTargetPos = null;
+                velocity = flyTo(chasePoint, lungeSpeed, false);
+                // Lead point can't be reached (e.g. behind a wall): chase the target itself for a bit.
+                if (!flightPathReaches && tick >= chaseActualUntil) chaseActualUntil = tick + 20;
             }
 
             mc.player.setSprinting(true);
@@ -742,16 +903,83 @@ public class SpearLunge extends Module {
         }
     }
 
+    /** Once per tick: remember where we were and whether we're actually moving. */
+    private void trackProgress() {
+        int tick = mc.player.tickCount;
+        if (tick == lungeTick) return;
+        Vec3 here = mc.player.getBoundingBox().getCenter();
+        boolean consecutive = lungePos != null && tick - lungeTick <= 2;
+        previousLungePos = consecutive ? lungePos : null;
+        if (consecutive && here.distanceTo(lungePos) < 0.2) stuckTicks++;
+        else stuckTicks = 0;
+        if (tick > forcePathUntil + 20) stuckCount = 0;
+        lungePos = here;
+        lungeTick = tick;
+    }
+
     /**
-     * Velocity toward {@code point}. Flies straight when nothing is in the way
-     * (same as before); otherwise follows an A* flight path around obstacles.
+     * We've been lunging without moving. First re-plan cell by cell and give up
+     * on the above point; if that doesn't help, back off and start a new pass.
+     * Returns true if it took over movement.
+     */
+    private boolean handleStuck() {
+        int tick = mc.player.tickCount;
+        boolean reachable = flightPathReaches;
+        stuckTicks = 0;
+        stuckCount++;
+        clearFlightPath();
+        skipAboveUntil = tick + 40;
+        forcePathUntil = tick + 10;
+        if (stuckCount >= 2 && reachable && reengage.get()) {
+            startRetreat();
+            skipAboveUntil = tick + 40;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * True if we are within stop distance of the target, or flew through it
+     * during the last tick. Being close through a wall or floor doesn't count.
+     */
+    private boolean madeContact(Entity target) {
+        double reach = contactReach();
+        AABB playerBox = mc.player.getBoundingBox();
+        AABB targetBox = target.getBoundingBox();
+        if (playerBox.intersects(targetBox)) return true;
+        if (playerBox.inflate(reach).intersects(targetBox)
+                && (canSeeTarget(target) || hasLineOfSight(playerBox.getCenter(), targetBox.getCenter()))) return true;
+
+        if (previousLungePos == null) return false;
+        AABB swept = targetBox.inflate(playerBox.getXsize() / 2.0 + reach,
+                playerBox.getYsize() / 2.0 + reach, playerBox.getZsize() / 2.0 + reach);
+        return swept.clip(previousLungePos, playerBox.getCenter())
+                .filter(hit -> hasLineOfSight(hit, targetBox.getCenter()))
+                .isPresent();
+    }
+
+    private boolean hasLineOfSight(Vec3 from, Vec3 to) {
+        return mc.level.clip(new ClipContext(from, to, ClipContext.Block.COLLIDER,
+                ClipContext.Fluid.NONE, mc.player)).getType() == HitResult.Type.MISS;
+    }
+
+    /** Scales the whole vector to respect the fall cap; clamping only Y would bend us off the path. */
+    private Vec3 limitDescent(Vec3 velocity) {
+        if (!fromAboveFallGuard || velocity.y >= -FROM_ABOVE_MAX_FALL_STEP) return velocity;
+        return velocity.scale(-FROM_ABOVE_MAX_FALL_STEP / velocity.y);
+    }
+
+    /**
+     * Velocity that brings our box center to {@code point}. Flies straight when
+     * nothing is in the way; otherwise follows an A* flight path around
+     * obstacles. {@code arrive} stops at the point instead of flying through it.
      * Steering is worked out once per tick and reused for every frame of it.
      */
-    private Vec3 flyTo(Vec3 point, double speed) {
-        Vec3 direct = point.subtract(mc.player.position()).normalize().scale(speed);
+    private Vec3 flyTo(Vec3 point, double speed, boolean arrive) {
+        Vec3 here = mc.player.getBoundingBox().getCenter();
         if (!pathfinding.get()) {
             clearFlightPath();
-            return direct;
+            return steer(here, point, speed, arrive);
         }
 
         int tick = mc.player.tickCount;
@@ -760,38 +988,59 @@ public class SpearLunge extends Module {
         }
 
         FlightPathfinder finder = new FlightPathfinder(mc.level, mc.player);
-        Vec3 here = mc.player.getBoundingBox().getCenter();
+        Vec3 goal = finder.nearestFit(point);
+        boolean forcePath = tick < forcePathUntil;
         Vec3 result;
 
-        if (finder.clearFlight(here, point)) {
+        // Under low ceilings a tiny height difference or a carpet edge shouldn't cost us the straight run.
+        boolean clear = finder.clearFlight(here, goal);
+        if (!clear) {
+            Vec3 level = finder.levelGoal(here, goal);
+            if (level != null) {
+                goal = level;
+                clear = true;
+            }
+        }
+
+        if (!forcePath && clear) {
             flightPath = null;
             flightPathIndex = 0;
-            result = direct;
+            flightPathReaches = true;
+            result = finder.safeStep(here, steer(here, goal, speed, arrive), goal);
         } else {
-            boolean stale = flightPath == null || flightPath.isEmpty()
-                    || flightPathIndex >= flightPath.size()
-                    || flightPathGoal == null || flightPathGoal.distanceTo(point) > 2.0
-                    || tick - flightPathTick >= 10
-                    || !finder.clearFlight(here, flightPath.get(flightPathIndex));
-            if (stale && tick != flightPathTick) {
-                flightPath = finder.find(here, point, pathfindingMaxNodes.get());
+            int age = tick - flightPathTick;
+            boolean replan;
+            if (flightPathPlannedGoal == null) {
+                replan = true;
+            } else if (flightPath == null || flightPath.isEmpty()) {
+                // Nothing found last time: a full search every tick would only cost FPS.
+                replan = flightPath == null || age >= 5;
+            } else {
+                replan = age >= 10
+                        || flightPathPlannedGoal.distanceTo(goal) > 2.0
+                        || (age >= 3 && !finder.clearFlight(here, flightPath.get(flightPathIndex)));
+            }
+            if (replan && age != 0) {
+                int budget = pathfindingMaxNodes.get() * (1 + Math.min(stuckCount, 3));
+                flightPath = finder.find(here, goal, budget, !forcePath);
+                flightPathReaches = finder.reachedGoal();
                 flightPathIndex = 0;
                 flightPathTick = tick;
+                flightPathPlannedGoal = goal;
             }
 
             if (flightPath == null || flightPath.isEmpty()) {
-                result = direct;
+                result = steer(here, goal, speed, arrive);
             } else {
-                // Drop waypoints we've reached or can already see past.
                 while (flightPathIndex < flightPath.size() - 1
-                        && (here.distanceTo(flightPath.get(flightPathIndex)) < 0.75
-                        || finder.clearFlight(here, flightPath.get(flightPathIndex + 1)))) {
+                        && canAdvance(finder, here, flightPath.get(flightPathIndex), flightPath.get(flightPathIndex + 1), forcePath)) {
                     flightPathIndex++;
                 }
-                Vec3 toWaypoint = flightPath.get(flightPathIndex).subtract(here);
-                double length = toWaypoint.length();
                 // Don't overshoot corners: never move further than the next waypoint in one tick.
-                result = length < 1.0E-4 ? direct : toWaypoint.scale(Math.min(speed, length) / length);
+                Vec3 waypoint = flightPath.get(flightPathIndex);
+                // The last waypoint is the target itself, unless the route is only partial.
+                boolean last = flightPathReaches && flightPathIndex == flightPath.size() - 1;
+                result = finder.safeStep(here, steer(here, waypoint, speed, arrive || !last), waypoint);
             }
         }
 
@@ -799,6 +1048,25 @@ public class SpearLunge extends Module {
         steerTick = tick;
         steerVelocity = result;
         return result;
+    }
+
+    /** Being near a waypoint isn't enough: turning before the next leg is clear hangs us on the corner. */
+    private boolean canAdvance(FlightPathfinder finder, Vec3 here, Vec3 waypoint, Vec3 next, boolean exact) {
+        double distance = here.distanceTo(waypoint);
+        if (distance < 0.1) return true;
+        return (!exact || distance < 0.3) && finder.clearFlight(here, next);
+    }
+
+    /** {@code arrive}: land on the point. Otherwise it's the target: stop in stabbing range of it. */
+    private Vec3 steer(Vec3 from, Vec3 to, double speed, boolean arrive) {
+        double distance = from.distanceTo(to);
+        double travel = arrive ? Math.min(speed, distance)
+                : FlightPathfinder.attackDistance(distance, speed, Math.min(ATTACK_STANDOFF, contactReach() + 0.5));
+        return limitDescent(FlightPathfinder.step(from, to, travel));
+    }
+
+    private double contactReach() {
+        return passStopDistance >= 0.0 ? passStopDistance : stopDistance.get();
     }
 
     private void updateTargetVelocity(Entity target) {
@@ -954,20 +1222,134 @@ public class SpearLunge extends Module {
                 && player.isFallFlying();
     }
 
-    private void rotateToPoint(Vec3 targetPos) {
-        if (mc.player == null || targetPos == null) return;
-        Vec3 toTarget = targetPos.subtract(mc.player.getEyePosition()).normalize();
-        float yaw = (float) (Math.toDegrees(Math.atan2(toTarget.z, toTarget.x)) - 90.0);
-        float pitch = (float) -Math.toDegrees(Math.asin(toTarget.y));
+    /**
+     * Movement goes for the lead point; aim switches to the real hitbox up close,
+     * because the stab is along the look direction.
+     */
+    private void aimForStab(Vec3 predictedTarget) {
+        double hitboxDistance = mc.player.getEyePosition().distanceTo(killtarget.getBoundingBox().getCenter());
+        if (hitboxDistance <= hitboxAimRange.get()) rotateToTarget(killtarget);
+        else rotateToPoint(predictedTarget);
+    }
+
+    private void applyAim(float yaw, float pitch) {
+        if (silentAim.get()) {
+            aimYaw = yaw;
+            aimPitch = pitch;
+            aimSet = true;
+            aimPending = true;
+            return;
+        }
+        aimSet = false;
+        aimPending = false;
         mc.player.setYRot(yaw);
         mc.player.setYHeadRot(yaw);
         mc.player.setXRot(pitch);
     }
 
+    private float sentYaw() {
+        return aimSet ? aimYaw : mc.player.getYRot();
+    }
+
+    private float sentPitch() {
+        return aimSet ? aimPitch : mc.player.getXRot();
+    }
+
+    /**
+     * Queue the silent aim once per tick. Aim is worked out every frame, and each
+     * queued rotation is its own packet. Runs before Meteor's own handler, which
+     * swaps the rotation in for this tick's packet and then restores the camera.
+     */
+    @EventHandler(priority = EventPriority.HIGHEST)
+    private void onSendMovementPackets(SendMovementPacketsEvent.Pre event) {
+        if (mc.player == null || mc.level == null) return;
+        int tick = mc.player.tickCount;
+        Vec3 pos = mc.player.position();
+        Vec3 moved = lastSentPos != null && tick - lastSentTick == 1 ? pos.subtract(lastSentPos) : Vec3.ZERO;
+        lastSentPos = pos;
+        lastSentTick = tick;
+
+        if (!currentlyCharging) {
+            aimSet = false;
+            aimPending = false;
+            return;
+        }
+        if (!aimPending) return;
+        if (mode.get() == Mode.Lunge && silentAim.get() && killtarget != null && killtarget.isAlive()) {
+            aimAfterMove(moved, tick);
+        }
+        aimPending = false;
+        Rotations.rotate(aimYaw, aimPitch, 100);
+    }
+
+    /**
+     * Final aim for this tick's packet, from where we ended up: the server stabs from
+     * there, and on a flat run the pre-move pitch goes over short targets.
+     *
+     * The server stabs every tick the spear is held, and any contact starts the
+     * cooldown for that target even if we were too slow to do damage. So the spear is
+     * only on the target for the first good contact of a pass, and points away while
+     * hovering, backing off or creeping in. Only pitch moves away: the server's stab
+     * uses last tick's yaw, which therefore has to stay on the target.
+     */
+    private void aimAfterMove(Vec3 moved, int tick) {
+        if (retreating) rotateToTarget(killtarget);
+        else aimForStab(predictedTargetCenter(killtarget));
+
+        Vec3 look = Vec3.directionFromRotation(aimPitch, aimYaw);
+        double forward = moved.dot(look);
+        if (!retreating && forward >= minStabSpeed() && tick >= nextStabTick) {
+            Vec3 center = killtarget.getBoundingBox().getCenter();
+            Vec3 eye = mc.player.getEyePosition();
+            if (mc.player.getTicksUsingItem() > currentReadyTicks()
+                    && eye.distanceTo(center) <= SPEAR_REACH + forward + 0.2
+                    && hasLineOfSight(eye, center)) {
+                nextStabTick = tick + STAB_COOLDOWN;
+            }
+            return;
+        }
+        aimPitch = look.y > 0.5 ? 90.0f : -90.0f;
+    }
+
+    private KineticWeapon heldSpear() {
+        return mc.player.getUseItem().get(DataComponents.KINETIC_WEAPON);
+    }
+
+    /** Slowest forward speed (blocks per tick) that still does damage. */
+    private double minStabSpeed() {
+        KineticWeapon spear = heldSpear();
+        float perSecond = spear == null ? 4.6f : spear.damageConditions().map(KineticWeapon.Condition::minRelativeSpeed).orElse(4.6f);
+        return perSecond / 20.0 + 0.02;
+    }
+
+    /**
+     * A held spear stops doing damage after a few seconds (8.75 for netherite), however
+     * fast you go. Lower and raise it again when that runs out.
+     */
+    private void rechargeIfSpent() {
+        KineticWeapon spear = heldSpear();
+        if (spear == null || mc.gameMode == null || spear.damageConditions().isEmpty()) return;
+        int lastDamageTick = spear.delayTicks() + spear.damageConditions().get().maxDurationTicks();
+        if (mc.player.getTicksUsingItem() < lastDamageTick) return;
+        InteractionHand hand = mc.player.getUsedItemHand();
+        mc.gameMode.releaseUsingItem(mc.player);
+        mc.gameMode.useItem(mc.player, hand);
+    }
+
+    private void rotateToPoint(Vec3 targetPos) {
+        if (mc.player == null || targetPos == null) return;
+        Vec3 toTarget = targetPos.subtract(mc.player.getEyePosition()).normalize();
+        float yaw = (float) (Math.toDegrees(Math.atan2(toTarget.z, toTarget.x)) - 90.0);
+        float pitch = (float) -Math.toDegrees(Math.asin(toTarget.y));
+        applyAim(yaw, pitch);
+    }
+
     private boolean isFromAbovePathValid(Vec3 abovePos, Entity target, boolean radiusCheck) {
         if (mc.level == null || abovePos == null) return false;
 
-        Vec3 targetCenter = target.getBoundingBox().getCenter();
+        // Everything here is a box center. End the drop with our feet level with the
+        // target's; at a short mob's center our own box would always be in the floor.
+        Vec3 targetCenter = target.position().add(0.0, mc.player.getBbHeight() / 2.0 + 0.01, 0.0);
 
         if (invalid(abovePos)) {
             return false;
@@ -1001,9 +1383,9 @@ public class SpearLunge extends Module {
     }
 
     private final BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
-    private final Map<Vec3, Boolean> positionCache = new HashMap<>();
-    private boolean invalid(Vec3 pos) {
+    private boolean invalid(Vec3 center) {
         if (mc.level == null) return true;
+        Vec3 pos = center.subtract(0.0, mc.player.getBbHeight() / 2.0, 0.0);
 
         double clampedY = Mth.clamp(pos.y, mc.level.getMinY(), mc.level.getMaxY() - 1);
         if (clampedY != pos.y) return true;
@@ -1012,8 +1394,6 @@ public class SpearLunge extends Module {
         int chunkX = floored.getX() >> 4;
         int chunkZ = floored.getZ() >> 4;
         if (mc.level.getChunkSource().getChunkNow(chunkX, chunkZ) == null) return true;
-
-        if (positionCache.containsKey(pos)) return positionCache.get(pos);
 
         Entity entity = mc.player;
         Vec3 delta = pos.subtract(entity.position());
@@ -1030,7 +1410,6 @@ public class SpearLunge extends Module {
                     if (state.is(Blocks.LAVA) || state.is(Blocks.FIRE) || state.is(Blocks.SOUL_FIRE)
                             || state.is(Blocks.MAGMA_BLOCK) || state.is(Blocks.CAMPFIRE)
                             || state.is(Blocks.SWEET_BERRY_BUSH) || state.is(Blocks.POWDER_SNOW)) {
-                        positionCache.put(pos, true);
                         return true;
                     }
                 }
@@ -1039,14 +1418,11 @@ public class SpearLunge extends Module {
 
         for (Entity e : mc.level.getEntities(entity, box)) {
             if (e.canBeCollidedWith(entity)) {
-                positionCache.put(pos, true);
                 return true;
             }
         }
 
-        boolean collides = mc.level.getBlockCollisions(entity, box).iterator().hasNext();
-        positionCache.put(pos, collides);
-        return collides;
+        return mc.level.getBlockCollisions(entity, box).iterator().hasNext();
     }
     private void rotateToTarget(Entity target) {
         if (mc.player == null || target == null) return;
@@ -1082,9 +1458,7 @@ public class SpearLunge extends Module {
         Vec3 toTarget = targetPos.subtract(playerPos).normalize();
         float yaw = (float) (Math.toDegrees(Math.atan2(toTarget.z, toTarget.x)) - 90.0);
         float pitch = (float) -Math.toDegrees(Math.asin(toTarget.y));
-        mc.player.setYRot(yaw);
-        mc.player.setYHeadRot(yaw);
-        mc.player.setXRot(pitch);
+        applyAim(yaw, pitch);
     }
 
     private void drawFlightPath(Render3DEvent event) {
@@ -1156,6 +1530,12 @@ public class SpearLunge extends Module {
             lastTargetDistance = killtarget != null ? mc.player.distanceTo(killtarget) : Double.MAX_VALUE;
             wasApproaching = false;
         }
+    }
+
+    private int currentReadyTicks() {
+        return mc.player.getUsedItemHand() == InteractionHand.MAIN_HAND
+                ? getReadyTicks(mc.player.getMainHandItem().getItem())
+                : getReadyTicks(mc.player.getOffhandItem().getItem());
     }
 
     private int getReadyTicks(Item item) {
@@ -1234,7 +1614,7 @@ public class SpearLunge extends Module {
             if (sendStartPos != null) {
                 ServerboundMovePlayerPacket startPacket = new ServerboundMovePlayerPacket.PosRot(
                         sendStartPos.x, sendStartPos.y, sendStartPos.z,
-                        mc.player.getYRot(), mc.player.getXRot(), false, false
+                        sentYaw(), sentPitch(), false, false
                 );
                 mc.player.connection.send(startPacket);
             }
@@ -1244,7 +1624,7 @@ public class SpearLunge extends Module {
             }
             ServerboundMovePlayerPacket endPacket = new ServerboundMovePlayerPacket.PosRot(
                     currentPos.x, currentPos.y, currentPos.z,
-                    mc.player.getYRot(), mc.player.getXRot(),
+                    sentYaw(), sentPitch(),
                     mc.player.onGround(), mc.player.horizontalCollision
             );
             mc.player.connection.send(endPacket);
@@ -1253,36 +1633,88 @@ public class SpearLunge extends Module {
         }
     }
 
+    /**
+     * The on-screen, unobstructed target closest to the crosshair, or null.
+     * Anything the crosshair is actually on counts as 0 degrees; ties go to the
+     * nearer one. Searched once per tick.
+     */
     private Entity target() {
         if (mc.player == null || mc.level == null) return null;
-        if (mc.hitResult instanceof EntityHitResult hit) {
-            if (isValidTarget(hit.getEntity())) return hit.getEntity();
+        int tick = mc.player.tickCount;
+        if (pickTick == tick && (pickedTarget == null || pickedTarget.isAlive())) return pickedTarget;
+        pickTick = tick;
+        pickedTarget = null;
+
+        Vec3 eye = mc.player.getEyePosition();
+        Vec3 look = mc.player.getViewVector(1.0f);
+        List<Candidate> candidates = new ArrayList<>();
+        for (Entity e : mc.level.entitiesForRendering()) {
+            if (!(e instanceof LivingEntity) || e == mc.player || !e.isAlive() || e.isSpectator()) continue;
+            if (e == mc.player.getVehicle() || !isValidTarget(e)) continue;
+            // Decoration, unless it was explicitly whitelisted.
+            if (e instanceof ArmorStand && !(targetListMode.get() == TargetListMode.Whitelist
+                    && targetEntities.get().contains(e.getType()))) continue;
+
+            AABB box = e.getBoundingBox();
+            double distance = eye.distanceTo(box.getCenter());
+            if (distance > maxrange.get()) continue;
+
+            double angle = 0.0;
+            if (!box.contains(eye) && box.clip(eye, eye.add(look.scale(distance + 4.0))).isEmpty()) {
+                // Angle to the part of the hitbox nearest the crosshair, so big or close mobs aren't penalized.
+                Vec3 onRay = eye.add(look.scale(distance));
+                Vec3 nearest = new Vec3(Mth.clamp(onRay.x, box.minX, box.maxX),
+                        Mth.clamp(onRay.y, box.minY, box.maxY),
+                        Mth.clamp(onRay.z, box.minZ, box.maxZ)).subtract(eye);
+                if (!isOnScreen(nearest)) continue;
+                angle = Math.acos(Mth.clamp(nearest.normalize().dot(look), -1.0, 1.0));
+            }
+            candidates.add(new Candidate(e, angle, distance));
         }
-        double maxRange = maxrange.get();
-        Vec3 eyePos = mc.player.getEyePosition();
-        Vec3 lookVec = mc.player.getViewVector(1.0f);
-        HitResult blockHit = mc.level.clip(new ClipContext(eyePos,
-                eyePos.add(lookVec.scale(maxRange)), ClipContext.Block.COLLIDER,
-                ClipContext.Fluid.NONE, mc.player));
-        double rayLength = blockHit.getType() == HitResult.Type.MISS ? maxRange :
-                eyePos.distanceTo(blockHit.getLocation());
-        List<Entity> candidates = mc.level.getEntities(mc.player,
-                mc.player.getBoundingBox().expandTowards(lookVec.scale(rayLength)),
-                e -> e instanceof LivingEntity && e.isAlive() && e != mc.player);
-        candidates.sort(Comparator.comparingDouble(e ->
-                eyePos.distanceToSqr(e.getBoundingBox().getCenter())));
-        double coneAngle = 0.999;
-        for (Entity e : candidates) {
-            double dist = eyePos.distanceTo(e.getBoundingBox().getCenter());
-            if (dist > maxRange) break;
-            if (!isValidTarget(e)) continue;
-            if (!canSeeTarget(e)) continue;
-            Vec3 toEntity = e.getBoundingBox().getCenter().subtract(eyePos).normalize();
-            if (lookVec.dot(toEntity) > coneAngle) {
-                return e;
+
+        candidates.sort(Comparator.comparingDouble(Candidate::angle).thenComparingDouble(Candidate::distance));
+        for (Candidate c : candidates) {
+            if (isAnyPartVisible(c.entity())) {
+                pickedTarget = c.entity();
+                break;
             }
         }
-        return null;
+        return pickedTarget;
+    }
+
+    private record Candidate(Entity entity, double angle, double distance) {
+    }
+
+    /** Whether a direction from the eye falls inside the player's view, using the FOV setting and window shape. */
+    private boolean isOnScreen(Vec3 direction) {
+        Vec3 forward = mc.player.getViewVector(1.0f);
+        Vec3 up = Vec3.directionFromRotation(mc.player.getXRot() - 90.0f, mc.player.getYRot());
+        Vec3 right = forward.cross(up);
+        double depth = direction.dot(forward);
+        if (depth <= 0.0) return false;
+        double tanV = Math.tan(Math.toRadians(mc.options.fov().get() / 2.0));
+        double tanH = tanV * mc.getWindow().getWidth() / Math.max(1, mc.getWindow().getHeight());
+        return Math.abs(direction.dot(up)) <= depth * tanV && Math.abs(direction.dot(right)) <= depth * tanH;
+    }
+
+    private boolean isAnyPartVisible(Entity target) {
+        if (canSeeTarget(target)) return true;
+        Vec3 eye = mc.player.getEyePosition();
+        return hasLineOfSight(eye, target.getEyePosition())
+                || hasLineOfSight(eye, target.position().add(0.0, 0.1, 0.0));
+    }
+
+    private boolean isLockedOn() {
+        return lockOn.get() && killtarget != null && killtarget.getId() == lockedId;
+    }
+
+    /** Switch to whatever is closest to the crosshair now; keep the current target if nothing is in view. */
+    private void repickTarget() {
+        if (isLockedOn()) return;
+        Entity picked = target();
+        if (picked == null || picked == killtarget) return;
+        killtarget = picked;
+        resetPass();
     }
 
     private boolean canSeeTarget(Entity target) {
