@@ -9,14 +9,21 @@ The base Lunge/Blink module plus:
 - **Pathfinding.** If the straight flight to the target (or to the FromAbove point) is blocked, the lunge plans a 3D A* flight path through open air around the obstacles, avoiding lava, fire, magma, cobwebs, cactus and similar blocks, and follows it. It flies straight again as soon as the target is in clear line. `FromAbove` no longer insists on the dive: if the point above the target or the drop from it is blocked, it goes for the target directly and paths around obstacles. `Auto_FromAboveFirst` behaves the same, plus the optional radius check from `Trigger Distance Validition`.
 - **Automatic elytra handling.** Fall-flying players are chased directly (`DirectionBased`). With the `Linear` engine the lateral lead is also capped at 1 block; the `Physics` engine models elytra flight, so its lead is not capped. Other targets keep your configured `Lunge Direction` and normal prediction. Turn off `Elytra Handling` to use the old behavior for every target.
 - **FromAbove fall protection.** While using `FromAbove`, the module caps the descent and resets fall distance on the way down, so the dive itself cannot deal fall damage. It does not import, toggle, or modify Meteor NoFall. Turn off `FromAbove Fall Protection` for full-speed dives with normal fall damage.
-- **Re-engage.** If a pass reaches the target and it is still alive, or if you start too close to the target, the module backs off to `Retreat Distance`, waits `Re-engage Delay`, and lunges again. It stops retreating after 40 ticks if something blocks it.
+- **Re-engage.** If a pass reaches the target and it is still alive, or if you start too close to the target, the module backs off to `Retreat Distance`, waits `Re-engage Delay`, and lunges again. It backs off in whichever direction has the most room; in small rooms it goes as far as it can and lunges from there, and it gives up on a retreat after 40 ticks at most.
+- **Low ceilings.** Spears can't hit anything closer than 2 blocks, so the lunge stops in stabbing range instead of landing on or past the target. That matters most on short, flat runs under 2-block ceilings. Aim is refreshed after each move (with `Silent Aim`), and it hovers slightly over carpet edges.
+- **Clean hits.** With `Silent Aim` on, the spear only points at the target when the hit will count. The server starts the 10-tick hit cooldown on any contact, even one too slow to do damage.
+- **Auto recharge.** A held spear stops doing damage after a while (about 9 seconds for netherite), so it is lowered and raised again when that runs out.
+- **Unstick.** Steps are shortened at doorways and ledges so the lunge doesn't catch on corners. If it still stops moving for a few ticks, it re-plans cell by cell and skips the FromAbove climb, then backs off for a new pass (with `Re-engage` on).
+- **Crosshair targeting.** It picks the visible, on-screen target closest to your crosshair (nothing behind walls; armor stands only if whitelisted). With `Silent Aim` on it follows your crosshair while the spear charges. After a kill it picks again.
+- **Lock on.** With `Lock On` on (the default), it stays on one target from launch until it dies, leaves `Max Targeting Range`, or you let go of right click, no matter where you look. Turn it off to pick whoever is closest to your crosshair on every pass.
+- **Silent aim.** With `Silent Aim` on (the default), the aim is only in the packets sent to the server, so your camera stays free. Turn it off to lock the camera on the target.
 - **NoFall is never touched.** There is no NoFall setting, import, or toggle. Use Meteor NoFall normally.
 
 ## Usage
 
 1. Put the jar in your `mods` folder next to Meteor Client.
 2. Enable **Spear Lunge** in **Combat**.
-3. Hold a spear, look at the target, and hold right click.
+3. Hold a spear, put your crosshair near the target, and hold right click.
 
 `Re-engage` is on by default. Turning it off restores the original `Stop on target` behavior. Setting `Target Prediction` to `0` aims directly at the target.
 
@@ -29,6 +36,8 @@ The base Lunge/Blink module plus:
 | `Target List Mode` | Blacklist | Whitelist or blacklist the selected entity types. |
 | `Target Entities` | empty | Entity types to include/exclude. |
 | `Ignore Friends` | off | Never target Meteor friends. |
+| `Silent Aim` | on | Aim server-side only; your camera is not moved. |
+| `Lock On` | on | Stay on one target instead of re-picking every pass. |
 | `Lunge Direction` | FromAbove | DirectionBased, FromAbove, or Auto_FromAboveFirst. |
 | `Above Height` | 10.0 | Height above the target used by FromAbove. |
 | `Above Height Trigger Distance` | 3.0 | Distance to the above point before diving at the target. |
@@ -40,8 +49,8 @@ The base Lunge/Blink module plus:
 | `Stop on target` | on | Original SpearKill stop-at-target behavior (when Re-engage is off). |
 | `Stop Distance` | 2.0 | Hitbox distance used by the original stop and by the close-range re-engage trigger. |
 | `Re-engage` | on | Back off and lunge again if the target survives a pass or you start too close. |
-| `Retreat Distance` | 8.0 | Distance to back away to before re-engaging. |
-| `Retreat Speed` | 10.0 | Speed used while backing away. |
+| `Retreat Distance` | 8.0 | Distance to back away to before re-engaging (less if there isn't room). |
+| `Retreat Speed` | 10.0 | Speed used while backing away (at most 7 is used, so the server does not rubber-band you). |
 | `Re-engage Delay` | 0 | Ticks to wait after backing off before lunging again. |
 | `Target Prediction` | 1.0 | Intercept lead: 0 = no lead, 1 = estimated intercept, 2 = double. |
 | `Lead Falloff` | 4.0 | Lead fades to zero within this distance, so the last stretch is a direct chase. |
