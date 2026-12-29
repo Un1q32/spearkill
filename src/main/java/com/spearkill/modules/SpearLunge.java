@@ -263,7 +263,7 @@ public class SpearLunge extends Module {
     );
     private final Setting<Double> retreatDistance = sgLunge.add(new DoubleSetting.Builder()
             .name("Retreat Distance")
-            .description("Distance to back away to before re-engaging.")
+            .description("Minimum distance to back away to before re-engaging. Direct lunges back off further when SpearVelocity needs a longer run-up.")
             .defaultValue(8.0)
             .min(3.0)
             .sliderRange(3.0, 20.0)
@@ -429,6 +429,8 @@ public class SpearLunge extends Module {
     /** Contact distance for this pass; shorter than Stop Distance when there was no room to back off. */
     private double passStopDistance = -1.0;
     private Vec3 retreatPoint = null;
+    /** Distance from the target this retreat is trying to reach. */
+    private double retreatWanted = 0.0;
     private float aimYaw;
     private float aimPitch;
     /** aimYaw/aimPitch hold a silent aim for the current charge. */
@@ -440,6 +442,8 @@ public class SpearLunge extends Module {
     private static final int STUCK_TICKS = 4;
     /** Center-to-center distance to end a lunge at: just outside the spear's 2-block minimum range. */
     private static final double ATTACK_STANDOFF = 2.4;
+    /** Extra run-up so a target closing in during the retreat doesn't shorten the lunge. */
+    private static final double RUN_UP_MARGIN = 1.0;
     /** Spear max reach; the server adds this tick's forward movement to it. */
     private static final double SPEAR_REACH = 4.5;
     /** The server ignores repeat contacts with the same entity for this long. */
@@ -654,12 +658,26 @@ public class SpearLunge extends Module {
         Vec3 here = mc.player.getBoundingBox().getCenter();
         FlightPathfinder finder = new FlightPathfinder(mc.level, mc.player);
         Vec3 threat = finder.nearestFit(killtarget.getBoundingBox().getCenter());
+        // Dives get their run-up from the above point; direct lunges need it from the retreat.
+        boolean direct = !diving && !firstPhase;
+        retreatWanted = direct ? Math.max(retreatDistance.get(), runUpDistance()) : retreatDistance.get();
         resetPass();
-        retreatPoint = finder.findRetreat(here, threat, retreatDistance.get());
+        retreatPoint = finder.findRetreat(here, threat, retreatWanted);
         retreatLastPos = null;
         retreatStall = 0;
         retreating = true;
         retreatTicks = 0;
+    }
+
+    /** Room needed for one full-speed step that still ends at the attack standoff. Damage scales with that step. */
+    private double runUpDistance() {
+        return ATTACK_STANDOFF + lungeSpeed() + RUN_UP_MARGIN;
+    }
+
+    private double lungeSpeed() {
+        double speed = getLungeStrength.get();
+        // 10 is right on the server's limit. Anything higher was chosen on purpose.
+        return speed <= 10.0 ? Math.min(speed, MAX_LUNGE_STEP) : speed;
     }
 
     private void endRetreat() {
@@ -695,7 +713,7 @@ public class SpearLunge extends Module {
         retreatLastPos = here;
 
         // Backed off as far as there is room for, or something is holding us.
-        boolean done = distance >= retreatDistance.get() || remaining < 0.3 || retreatStall >= 3;
+        boolean done = distance >= retreatWanted || remaining < 0.3 || retreatStall >= 3;
         if (done) {
             mc.player.setDeltaMovement(0, 0, 0);
         } else {
@@ -834,9 +852,7 @@ public class SpearLunge extends Module {
 
             if (stuckTicks >= STUCK_TICKS && handleStuck()) return;
 
-            double lungeSpeed = getLungeStrength.get();
-            // 10 is right on the server's limit. Anything higher was chosen on purpose.
-            if (lungeSpeed <= 10.0) lungeSpeed = Math.min(lungeSpeed, MAX_LUNGE_STEP);
+            double lungeSpeed = lungeSpeed();
 
             int tick = mc.player.tickCount;
             Vec3 chasePoint = tick < chaseActualUntil ? killtarget.getBoundingBox().getCenter() : predictedTarget;
@@ -970,6 +986,18 @@ public class SpearLunge extends Module {
     }
 
     /**
+     * In the open, capping only the fall speed keeps the sideways speed of a slanted
+     * attack. Null if the cap doesn't apply or there isn't room to leave the straight line.
+     */
+    private Vec3 openDescent(FlightPathfinder finder, Vec3 from, Vec3 to, double speed) {
+        Vec3 full = attackStep(from, to, speed);
+        if (!fromAboveFallGuard || full.y >= -FROM_ABOVE_MAX_FALL_STEP) return null;
+        Vec3 step = new Vec3(full.x, -FROM_ABOVE_MAX_FALL_STEP, full.z);
+        Vec3 landed = from.add(step);
+        return finder.clearFlight(from, landed) && finder.clearFlight(landed, to) ? step : null;
+    }
+
+    /**
      * Velocity that brings our box center to {@code point}. Flies straight when
      * nothing is in the way; otherwise follows an A* flight path around
      * obstacles. {@code arrive} stops at the point instead of flying through it.
@@ -1006,7 +1034,8 @@ public class SpearLunge extends Module {
             flightPath = null;
             flightPathIndex = 0;
             flightPathReaches = true;
-            result = finder.safeStep(here, steer(here, goal, speed, arrive), goal);
+            Vec3 step = arrive ? null : openDescent(finder, here, goal, speed);
+            result = step != null ? step : finder.safeStep(here, steer(here, goal, speed, arrive), goal);
         } else {
             int age = tick - flightPathTick;
             boolean replan;
@@ -1059,10 +1088,14 @@ public class SpearLunge extends Module {
 
     /** {@code arrive}: land on the point. Otherwise it's the target: stop in stabbing range of it. */
     private Vec3 steer(Vec3 from, Vec3 to, double speed, boolean arrive) {
-        double distance = from.distanceTo(to);
-        double travel = arrive ? Math.min(speed, distance)
-                : FlightPathfinder.attackDistance(distance, speed, Math.min(ATTACK_STANDOFF, contactReach() + 0.5));
-        return limitDescent(FlightPathfinder.step(from, to, travel));
+        return limitDescent(arrive
+                ? FlightPathfinder.step(from, to, Math.min(speed, from.distanceTo(to)))
+                : attackStep(from, to, speed));
+    }
+
+    private Vec3 attackStep(Vec3 from, Vec3 to, double speed) {
+        return FlightPathfinder.step(from, to, FlightPathfinder.attackDistance(
+                from.distanceTo(to), speed, Math.min(ATTACK_STANDOFF, contactReach() + 0.5)));
     }
 
     private double contactReach() {
@@ -1305,10 +1338,26 @@ public class SpearLunge extends Module {
                     && eye.distanceTo(center) <= SPEAR_REACH + forward + 0.2
                     && hasLineOfSight(eye, center)) {
                 nextStabTick = tick + STAB_COOLDOWN;
+                // At speed the stab reaches well past Hitbox Aim Range. We've already moved,
+                // so the lead point's travel time would put it ahead of the target.
+                if (eye.distanceTo(center) > hitboxAimRange.get()) aimAtArrival(center);
             }
             return;
         }
         aimPitch = look.y > 0.5 ? 90.0f : -90.0f;
+    }
+
+    /** Aim at the target where the server will have it when this packet arrives: ping lead only, no travel time. */
+    private void aimAtArrival(Vec3 center) {
+        if (targetPrediction.get() > 0.0 && predictionEngine.get() == PredictionEngine.Physics
+                && killtarget instanceof LivingEntity living && pingLeadTicks() > 0) {
+            List<Vec3> path = motionTracker.predict(living, mc.player.tickCount, predictionTicks.get(), pingLeadTicks());
+            if (!path.isEmpty()) {
+                rotateToPoint(center.add(path.get(0).subtract(center).scale(targetPrediction.get())));
+                return;
+            }
+        }
+        rotateToTarget(killtarget);
     }
 
     private KineticWeapon heldSpear() {

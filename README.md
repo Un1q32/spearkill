@@ -49,7 +49,7 @@ The base Lunge/Blink module plus:
 | `Stop on target` | on | Original SpearKill stop-at-target behavior (when Re-engage is off). |
 | `Stop Distance` | 2.0 | Hitbox distance used by the original stop and by the close-range re-engage trigger. |
 | `Re-engage` | on | Back off and lunge again if the target survives a pass or you start too close. |
-| `Retreat Distance` | 8.0 | Distance to back away to before re-engaging (less if there isn't room). |
+| `Retreat Distance` | 8.0 | Minimum distance to back away to before re-engaging. Direct lunges back off further if `SpearVelocity` needs a longer run-up (about 13 blocks at 10). Less if there isn't room. |
 | `Retreat Speed` | 10.0 | Speed used while backing away (at most 7 is used, so the server does not rubber-band you). |
 | `Re-engage Delay` | 0 | Ticks to wait after backing off before lunging again. |
 | `Target Prediction` | 1.0 | Intercept lead: 0 = no lead, 1 = estimated intercept, 2 = double. |
